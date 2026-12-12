@@ -72,12 +72,279 @@ fn together(a: A, io: std.Io, m: *M, prompts: []const []const u32, answers: []co
     for (&streams, answers) |*s, want| try std.testing.expectEqualSlices(u32, want, s.emitted());
 }
 
+fn timeGpu(queue: mtl.Queue, reps: usize, ctx: anytype, comptime body: anytype) !f64 {
+    {
+        const wcb = queue.commandBuffer();
+        var wenc = wcb.compute(.serial);
+        try body(ctx, &wenc);
+        wenc.end();
+        wcb.commit();
+        wcb.wait();
+        if (wcb.failure() != null) return error.GpuFailed;
+    }
+    const t0 = mtl.clock.seconds();
+    for (0..reps) |_| {
+        const cb = queue.commandBuffer();
+        var enc = cb.compute(.serial);
+        try body(ctx, &enc);
+        enc.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure() != null) return error.GpuFailed;
+    }
+    return ((mtl.clock.seconds() - t0) * 1000.0) / @as(f64, @floatFromInt(reps));
+}
+
+fn benchExlr8(a: A, io: std.Io, gpu: *Gpu, dir: []const u8) !void {
+    const t_load0 = mtl.clock.seconds();
+    var c: k3.config.Config = .{};
+    c.layers = 4;
+    c.dsa = .{ .heads = 32, .dim = 128, .topk = 2048 };
+    c.full_attn = .empty;
+    c.full_attn.set(3);
+    const plan: k3.parallel.Plan = .{ .tp = 2, .rank = 0, .ep = 2, .ep_rank = 0 };
+    var g = try k3.graph.Graph.loadExlr8(a, io, gpu.device, gpu.queue, &gpu.k, c, plan, dir, k3.backend.exlr8_gpu_rows);
+    defer g.deinit();
+    const max_ctx: u32 = 36864;
+    const m = try M.init(a, &g, gpu.device, gpu.queue, &gpu.k, 1, max_ctx, &.{});
+    defer m.deinit();
+    std.debug.print("BENCH_EXLR8_LOADED dir={s} load_s={d:.2} alloc_gib={d:.2}\n", .{
+        dir,
+        mtl.clock.seconds() - t_load0,
+        @as(f64, @floatFromInt(gpu.device.allocated())) / (1024.0 * 1024.0 * 1024.0),
+    });
+
+    // Seed MLA & DSA caches at layer 3 with non-zero bf16 values across max_ctx so sparse/dense reads realistic data.
+    {
+        const cb = gpu.queue.commandBuffer();
+        const e = cb.compute(.serial);
+        const mla_buf = m.state.mla[3].?;
+        gpu.k.fill(e, .{ .buf = mla_buf }, .bf16, .{ .seed = 0x12345678, .count = @intCast(mla_buf.length() / 2), .kind = k3.kernels.fill_w, .e0 = 8 });
+        if (m.state.dsa[3]) |dsa_buf| {
+            gpu.k.fill(e, .{ .buf = dsa_buf }, .bf16, .{ .seed = 0x87654321, .count = @intCast(dsa_buf.length() / 2), .kind = k3.kernels.fill_w, .e0 = 8 });
+        }
+        e.end();
+        cb.commit();
+        cb.wait();
+    }
+
+    var tok_buf = try a.alloc(u32, 1024);
+    defer a.free(tok_buf);
+    for (tok_buf, 0..) |*t, idx| t.* = @intCast((idx * 131 + 17) % g.c.vocab);
+
+    const Case = struct { label: []const u8, rows: u32, pos: u32, commit: bool, only_last: bool, reps: usize };
+    const cases = [_]Case{
+        .{ .label = "decode_r1_ctx256", .rows = 1, .pos = 256, .commit = false, .only_last = false, .reps = 6 },
+        .{ .label = "verify_r4_ctx256", .rows = 4, .pos = 256, .commit = false, .only_last = false, .reps = 6 },
+        .{ .label = "verify_r8_ctx256", .rows = 8, .pos = 256, .commit = false, .only_last = false, .reps = 6 },
+        .{ .label = "verify_r8_ctx35k", .rows = 8, .pos = 35381, .commit = false, .only_last = false, .reps = 6 },
+        .{ .label = "prefill_r1024_ctx2k", .rows = 1024, .pos = 1024, .commit = true, .only_last = true, .reps = 2 },
+        .{ .label = "prefill_r1024_ctx35k", .rows = 1024, .pos = 34365, .commit = true, .only_last = true, .reps = 2 },
+    };
+
+    for (cases) |cs| {
+        m.state.streams[0] = .{ .pos = cs.pos, .kept = 0 };
+        try m.scratch.load(&m.state, &.{.{ .slot = 0, .rows = cs.rows, .commit = cs.commit }}, tok_buf[0..cs.rows]);
+        const x: k3.layer.Ctx = .{
+            .k = &gpu.k,
+            .c = &g.c,
+            .sc = &m.scratch,
+            .st = &m.state,
+            .experts = undefined,
+            .pair = null,
+            .plan = plan,
+            .exlr8_rt = if (g.exlr8_rt) |*rt| rt else null,
+            .exlr8_layers = g.exlr8_layers.items,
+            .only_last_logits = cs.only_last,
+        };
+
+        // Prime realistic hidden states & router assignments from real embeddings + layer 0 + layer 1 pre-MoE.
+        {
+            const cb = gpu.queue.commandBuffer();
+            var enc = cb.compute(.serial);
+            x.k.embedRows(enc, x.sc.ref("ids"), g.head.embed.ref, x.sc.ref("prefix"), x.sc.rows, g.c.hidden);
+            try k3.layer.encode(x, &enc, 0, &g.layers[0]);
+            k3.layer.residual(x, enc, 1, &g.layers[1], true);
+            k3.layer.kda(x, &enc, 1, &g.layers[1].attn.kda);
+            k3.layer.residual(x, enc, 1, &g.layers[1], false);
+            const mw = &g.layers[1].mlp.moe;
+            x.k.rows(enc, x.sc.ref("xin"), mw.router.ref, x.sc.ref("rlogits"), x.sc.ref("part"), true, .{ .K = g.c.hidden, .N = g.c.experts, .rows = x.sc.rows, .x_stride = g.c.hidden, .y_stride = g.c.experts });
+            x.k.routeTopk(enc, x.sc.ref("rlogits"), mw.bias.ref, x.sc.ref("tids"), x.sc.ref("tw"), x.sc.rows, .{ .experts = g.c.experts, .topk = g.c.topk });
+            x.k.rows(enc, x.sc.ref("xin"), mw.down.ref, x.sc.ref("lat"), x.sc.ref("part"), false, .{ .K = g.c.hidden, .N = g.c.latent, .rows = x.sc.rows, .x_stride = g.c.hidden, .y_stride = g.c.latent });
+            enc.end();
+            cb.commit();
+            cb.wait();
+        }
+
+        const res_ms = (try timeGpu(gpu.queue, cs.reps, .{ .x = x, .l = &g.layers[1] }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                for (0..4) |_| k3.layer.residual(c_in.x, enc.*, 1, c_in.l, false);
+            }
+        }.run)) / 4.0;
+
+        const kda_total_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x, .w = &g.layers[1].attn.kda }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                k3.layer.kda(c_in.x, enc, 1, c_in.w);
+            }
+        }.run);
+
+        const kda_rec_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x, .w = &g.layers[1].attn.kda }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                const cfg = c_in.x.c;
+                const kh = c_in.x.plan.kdaHeads(cfg);
+                const nh = kh.hi - kh.lo;
+                const W = nh * cfg.kda_dim;
+                const kw = k3.kernels.KdaWeights{
+                    .conv_q = k3.kernels.addr(c_in.w.conv_q.ref),
+                    .conv_k = k3.kernels.addr(c_in.w.conv_k.ref),
+                    .conv_v = k3.kernels.addr(c_in.w.conv_v.ref),
+                    .A_log = k3.kernels.addr(c_in.w.A_log.ref),
+                    .dt_bias = k3.kernels.addr(c_in.w.dt_bias.ref),
+                    .o_norm = k3.kernels.addr(c_in.w.o_norm.ref),
+                };
+                c_in.x.k.kdaRound(enc.*, c_in.x.sc.ref("proj"), c_in.x.sc.ref("f"), c_in.x.sc.ref("braw"), c_in.x.sc.ref("g2"), c_in.x.sc.ref("y"), c_in.x.sc.ref("kseg"), c_in.x.sc.nseg, c_in.x.st.kdaState(1), kw, .{ .heads = nh, .head0 = kh.lo, .proj_stride = 3 * W, .gate_stride = W, .out_stride = W, .log_rows = c_in.x.st.limits.log_rows, .lower_bound = cfg.lower_bound, .eps = cfg.eps });
+            }
+        }.run);
+
+        const mla_total_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x, .w = &g.layers[3].attn.mla }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                k3.layer.mla(c_in.x, enc, 3, c_in.w);
+            }
+        }.run);
+
+        const mla_qlat_uv_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x, .w = &g.layers[3].attn.mla }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                const ma = k3.layer.mlaArgs(c_in.x, 3, c_in.w.kvb.shape[0]);
+                c_in.x.k.mlaCache(enc.*, c_in.x.sc.ref("kv"), c_in.w.kva_norm.ref, c_in.x.sc.ref("mrows"), ma);
+                c_in.x.k.mlaQlat(enc.*, c_in.x.sc.ref("q"), c_in.w.kvb.ref, c_in.x.sc.ref("qlat"), ma);
+                c_in.x.k.mlaUv(enc.*, c_in.x.sc.ref("olat"), c_in.w.kvb.ref, c_in.x.sc.ref("g2"), c_in.x.sc.ref("y"), ma);
+            }
+        }.run);
+
+        const mla_dsa_att_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x, .w = &g.layers[3].attn.mla }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                const cfg = c_in.x.c;
+                const sc = c_in.x.sc;
+                const ma = k3.layer.mlaArgs(c_in.x, 3, c_in.w.kvb.shape[0]);
+                const d = cfg.dsa.?;
+                const idx = &c_in.w.indexer.?;
+                const da = k3.kernels.DsaArgs{
+                    .cache = c_in.x.st.dsaCache(3),
+                    .rows = sc.rows,
+                    .slot_keys = c_in.x.st.limits.max_ctx,
+                    .topk = d.topk,
+                    .score_stride = sc.score_stride,
+                    .eps = cfg.eps,
+                    .key_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(d.dim))),
+                    .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(d.heads))),
+                };
+                c_in.x.k.dsaKey(enc.*, sc.ref("dk"), idx.norm.ref, idx.bias.ref, sc.ref("mrows"), da);
+                var max_n: u32 = 0;
+                for (sc.mrows.slice(k3.kernels.MlaRow, sc.rows)) |r| max_n = @max(max_n, r.pos + 1);
+                if (max_n > d.topk) {
+                    c_in.x.k.dsaScores(enc.*, sc.ref("dq"), sc.ref("dw"), sc.ref("mrows"), sc.ref("dsa_scores"), max_n, da);
+                    c_in.x.k.dsaTopk(enc.*, sc.ref("dsa_scores"), sc.ref("mrows"), sc.ref("dsa_lists"), sc.ref("dsa_nkeys"), da);
+                    c_in.x.k.mlaAttendSparse(enc.*, sc.ref("q"), sc.ref("qlat"), sc.ref("mrows"), sc.ref("dsa_lists"), sc.ref("dsa_nkeys"), sc.ref("partial"), ma, d.topk);
+                    c_in.x.k.mlaMergeSparse(enc.*, sc.ref("partial"), sc.ref("dsa_nkeys"), sc.ref("olat"), ma);
+                } else {
+                    c_in.x.k.mlaAttend(enc.*, sc.ref("q"), sc.ref("qlat"), sc.ref("mrows"), sc.ref("partial"), ma);
+                    c_in.x.k.mlaMerge(enc.*, sc.ref("partial"), sc.ref("mrows"), sc.ref("olat"), ma);
+                }
+            }
+        }.run);
+
+        const dense_mlp_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x, .w = &g.layers[0].mlp.dense }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                k3.layer.dense(c_in.x, enc, c_in.w);
+            }
+        }.run);
+
+        // Re-prime router & lat for layer 1 MoE breakdown
+        {
+            const cb = gpu.queue.commandBuffer();
+            const enc = cb.compute(.serial);
+            k3.layer.residual(x, enc, 1, &g.layers[1], false);
+            const mw = &g.layers[1].mlp.moe;
+            x.k.rows(enc, x.sc.ref("xin"), mw.router.ref, x.sc.ref("rlogits"), x.sc.ref("part"), true, .{ .K = g.c.hidden, .N = g.c.experts, .rows = x.sc.rows, .x_stride = g.c.hidden, .y_stride = g.c.experts });
+            x.k.routeTopk(enc, x.sc.ref("rlogits"), mw.bias.ref, x.sc.ref("tids"), x.sc.ref("tw"), x.sc.rows, .{ .experts = g.c.experts, .topk = g.c.topk });
+            x.k.rows(enc, x.sc.ref("xin"), mw.down.ref, x.sc.ref("lat"), x.sc.ref("part"), false, .{ .K = g.c.hidden, .N = g.c.latent, .rows = x.sc.rows, .x_stride = g.c.hidden, .y_stride = g.c.latent });
+            enc.end();
+            cb.commit();
+            cb.wait();
+        }
+
+        const moe_routed_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                try k3.exlr8_model.runRouted(c_in.x.exlr8_rt.?, &c_in.x.exlr8_layers[0], c_in.x.k, c_in.x.c, null, enc, c_in.x.sc);
+            }
+        }.run);
+
+        const moe_shared_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                try k3.exlr8_model.runShared(c_in.x.exlr8_rt.?, &c_in.x.exlr8_layers[0], c_in.x.k, c_in.x.c, null, enc, c_in.x.sc);
+            }
+        }.run);
+
+        const moe_total_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x, .w = &g.layers[1].mlp.moe }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                try k3.layer.moe(c_in.x, enc, c_in.w);
+            }
+        }.run);
+
+        const head_ms = try timeGpu(gpu.queue, cs.reps, .{ .x = x, .h = &g.head }, struct {
+            fn run(c_in: anytype, enc: *mtl.ComputeEncoder) !void {
+                k3.layer.head(c_in.x, enc, c_in.h, 4);
+            }
+        }.run);
+
+        const kda_proj_ms = @max(0.0, kda_total_ms - kda_rec_ms);
+        const mla_proj_ms = @max(0.0, mla_total_ms - mla_qlat_uv_ms - mla_dsa_att_ms);
+        const moe_dense_ms = @max(0.0, moe_total_ms - moe_routed_ms - moe_shared_ms);
+
+        const ex_res = 186.0 * res_ms;
+        const ex_kda_proj = 69.0 * kda_proj_ms;
+        const ex_kda_rec = 69.0 * kda_rec_ms;
+        const ex_mla_proj = 24.0 * mla_proj_ms;
+        const ex_mla_qlat_uv = 24.0 * mla_qlat_uv_ms;
+        const ex_mla_dsa_att = 24.0 * mla_dsa_att_ms;
+        const ex_dense_mlp = 1.0 * dense_mlp_ms;
+        const ex_moe_dense = 92.0 * moe_dense_ms;
+        const ex_moe_routed = 92.0 * moe_routed_ms;
+        const ex_moe_shared = 92.0 * moe_shared_ms;
+        const ex_total = ex_res + 69.0 * kda_total_ms + 24.0 * mla_total_ms + ex_dense_mlp + 92.0 * moe_total_ms + head_ms;
+
+        std.debug.print(
+            "BENCH_93L [{s}] TOTAL={d:.1}ms | MoE_routed={d:.1} MoE_shared={d:.1} MoE_dense={d:.1} | KDA_proj={d:.1} KDA_rec={d:.1} | MLA_proj={d:.1} MLA_qlat_uv={d:.1} MLA_dsa_att={d:.1} | resNorm={d:.1} dense0={d:.1} head={d:.1}\n",
+            .{
+                cs.label,
+                ex_total,
+                ex_moe_routed,
+                ex_moe_shared,
+                ex_moe_dense,
+                ex_kda_proj,
+                ex_kda_rec,
+                ex_mla_proj,
+                ex_mla_qlat_uv,
+                ex_mla_dsa_att,
+                ex_res,
+                ex_dense_mlp,
+                head_ms,
+            },
+        );
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     var gpu = try Gpu.init();
     defer gpu.deinit();
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    if (argv.len >= 3 and std.mem.eql(u8, argv[1], "--bench-exlr8")) {
+        try benchExlr8(a, init.io, &gpu, argv[2]);
+        return;
+    }
     var source: Synth = .{ .gpa = a, .device = gpu.device, .queue = gpu.queue, .k = &gpu.k };
     defer source.deinit();
     var c: k3.config.Config = .{};
