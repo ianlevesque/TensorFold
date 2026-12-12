@@ -13,7 +13,9 @@ pub const job_rows = 32;
 pub const Pipelines = struct {
     prompt: mtl.Pipeline,
     nax16: ?mtl.Pipeline,
+    nax16_pair: ?mtl.Pipeline,
     nax: mtl.Pipeline,
+    nax_pair: ?mtl.Pipeline,
     nax64: mtl.Pipeline,
     dense: mtl.Pipeline,
     pmcgx_lut: mtl.Buffer,
@@ -38,8 +40,12 @@ pub const Pipelines = struct {
         errdefer p.deinit();
         const nax16: ?mtl.Pipeline = mtl.Pipeline.init(device, lt, "tf_exlr8_prompt_nax16", false) catch null;
         errdefer if (nax16) |q| q.deinit();
+        const nax16_pair: ?mtl.Pipeline = mtl.Pipeline.init(device, lt, "tf_exlr8_prompt_nax16_pair", false) catch null;
+        errdefer if (nax16_pair) |q| q.deinit();
         const nax = try mtl.Pipeline.init(device, lt, "tf_exlr8_prompt_nax", false);
         errdefer nax.deinit();
+        const nax_pair: ?mtl.Pipeline = mtl.Pipeline.init(device, lt, "tf_exlr8_prompt_nax_pair", false) catch null;
+        errdefer if (nax_pair) |q| q.deinit();
         const nax64 = try mtl.Pipeline.init(device, lt, "tf_exlr8_prompt_nax64", false);
         errdefer nax64.deinit();
         const d = try mtl.Pipeline.init(device, ld, "tf_exlr8_dense_prompt", false);
@@ -49,7 +55,7 @@ pub const Pipelines = struct {
         const pmcgx_lut = try op.initPmcgxLut(device, lt);
         errdefer pmcgx_lut.deinit();
         const pmul1x_lut = try op.initPmul1xLut(device, lt);
-        return .{ .prompt = p, .nax16 = nax16, .nax = nax, .nax64 = nax64, .dense = d, .pmcgx_lut = pmcgx_lut, .pmul1x_lut = pmul1x_lut };
+        return .{ .prompt = p, .nax16 = nax16, .nax16_pair = nax16_pair, .nax = nax, .nax_pair = nax_pair, .nax64 = nax64, .dense = d, .pmcgx_lut = pmcgx_lut, .pmul1x_lut = pmul1x_lut };
     }
 
     pub fn deinit(p: *Pipelines) void {
@@ -57,7 +63,9 @@ pub const Pipelines = struct {
         p.pmcgx_lut.deinit();
         p.prompt.deinit();
         if (p.nax16) |q| q.deinit();
+        if (p.nax16_pair) |q| q.deinit();
         p.nax.deinit();
+        if (p.nax_pair) |q| q.deinit();
         p.nax64.deinit();
         p.dense.deinit();
     }
@@ -120,6 +128,20 @@ pub fn encodeNax(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Ta
 
 pub fn encodeNax16Indirect(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, x_stride: usize, y_stride: usize, y_f32: bool, members: op.Ref, args: op.Ref) void {
     bindPipe(p.nax16 orelse p.nax, e, x, t, y, 16, x_stride, y_stride, y_f32, members);
+    e.setBuffer(p.pmcgx_lut, 0, 9);
+    e.setBuffer(p.pmul1x_lut, 0, 10);
+    e.dispatchIndirect(args.buf, args.off, .{ .width = 256 });
+}
+
+pub fn encodeNax16PairIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, x_stride: usize, y_stride: usize, y_f32: bool, members: op.Ref, args: op.Ref) void {
+    bindPipe(p.nax16_pair orelse (p.nax16 orelse p.nax), e, x, t, y, 16, x_stride, y_stride, y_f32, members);
+    e.setBuffer(p.pmcgx_lut, 0, 9);
+    e.setBuffer(p.pmul1x_lut, 0, 10);
+    e.dispatchIndirect(args.buf, args.off, .{ .width = 256 });
+}
+
+pub fn encodeNaxPairIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, x_stride: usize, y_stride: usize, y_f32: bool, members: op.Ref, args: op.Ref) void {
+    bindPipe(p.nax_pair orelse p.nax, e, x, t, y, job_rows, x_stride, y_stride, y_f32, members);
     e.setBuffer(p.pmcgx_lut, 0, 9);
     e.setBuffer(p.pmul1x_lut, 0, 10);
     e.dispatchIndirect(args.buf, args.off, .{ .width = 256 });

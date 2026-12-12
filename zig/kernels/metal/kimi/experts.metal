@@ -456,10 +456,10 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
     const uint wide_total = uint(wide_off[local_n]);
     dispatch[0] = one_total * 2u * a.halves, dispatch[1] = 1u, dispatch[2] = 1u, dispatch[3] = 0u;
     dispatch[4] = one_total * a.latent_blocks, dispatch[5] = 1u, dispatch[6] = 1u, dispatch[7] = 0u;
-    dispatch[8] = small_total * 2u * a.halves, dispatch[9] = 1u, dispatch[10] = 1u, dispatch[11] = 0u;
-    dispatch[12] = small_total * a.latent_blocks, dispatch[13] = 1u, dispatch[14] = 1u, dispatch[15] = 0u;
-    dispatch[16] = nax_total * 2u * a.halves, dispatch[17] = 1u, dispatch[18] = 1u, dispatch[19] = 0u;
-    dispatch[20] = nax_total * a.latent_blocks, dispatch[21] = 1u, dispatch[22] = 1u, dispatch[23] = 0u;
+    dispatch[8] = small_total * a.halves, dispatch[9] = 1u, dispatch[10] = 1u, dispatch[11] = 0u;
+    dispatch[12] = small_total * (a.latent_blocks / 2u), dispatch[13] = 1u, dispatch[14] = 1u, dispatch[15] = 0u;
+    dispatch[16] = nax_total * a.halves, dispatch[17] = 1u, dispatch[18] = 1u, dispatch[19] = 0u;
+    dispatch[20] = nax_total * (a.latent_blocks / 2u), dispatch[21] = 1u, dispatch[22] = 1u, dispatch[23] = 0u;
     dispatch[24] = wide_total * 2u * a.halves, dispatch[25] = 1u, dispatch[26] = 1u, dispatch[27] = 0u;
     dispatch[28] = wide_total * a.latent_blocks, dispatch[29] = 1u, dispatch[30] = 1u, dispatch[31] = 0u;
   }
@@ -534,14 +534,18 @@ kernel void k3_situ_rotate(device const bfloat* gu [[buffer(0)]], const device h
   const uint scale_off = a.per_row_scale != 0u ? suh[p] : a.fixed_scale;
   const uint base = block * 128u;
   float v[4];
-  if (a.split_gu != 0u) {
+  if (a.split_gu >= 2u) {
     device const float* gu_f = reinterpret_cast<device const float*>(gu);
-    const ulong gu_row4 = ulong(p) * (4ul * ulong(N));
+    const ulong stride_s = 2ul * ulong(N);
+    const ulong gu_row_s = ulong(p) * ulong(a.split_gu) * stride_s;
     for (uint q = 0; q < 4u; ++q) {
       const uint c = base + lane + 32u * q;
-      const float g = float(bfloat(gu_f[gu_row4 + c] + gu_f[gu_row4 + 2u * N + c]));
-      const float u = float(bfloat(gu_f[gu_row4 + N + c] + gu_f[gu_row4 + 3u * N + c]));
-      float x = float(bfloat(k3_situ(g, u, a.beta, a.lin)));
+      float gs = 0.0f, us = 0.0f;
+      for (uint sp = 0u; sp < a.split_gu; ++sp) {
+        gs += gu_f[gu_row_s + ulong(sp) * stride_s + c];
+        us += gu_f[gu_row_s + ulong(sp) * stride_s + N + c];
+      }
+      float x = float(bfloat(k3_situ(float(bfloat(gs)), float(bfloat(us)), a.beta, a.lin)));
       if (scale_off != 0xFFFFFFFFu) x *= float(halves[scale_off + c]);
       v[q] = x;
     }

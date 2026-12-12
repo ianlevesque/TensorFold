@@ -95,6 +95,7 @@ inline TfExlr8Lane tf_exlr8_lane(uint tag, uint lane) {
 template <uint K>
 inline uint3 tf_exlr8_job_words(const device uint* tile, uint lane, TfExlr8Lane L) {
   if constexpr (K >= 2 && K <= 4) return tf_exlr8_words<K>(tile, lane);
+  else if (L.h <= 4u) return uint3(tile[L.i0], L.off ? tile[L.i1] : 0u, 0u);
   else return uint3(tile[L.i0], tile[L.i1], tile[L.i2]);
 }
 // Pure-register pmul1x-f16 exact integer pair in [-510, +510] converted directly to target type (0 half->float round-trip).
@@ -116,24 +117,46 @@ inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L,
   (void)pmul1x_lut;
   if constexpr (K >= 2 && K <= 4) tf_exlr8_unpack<K>(t, lane, w);
   else if constexpr (K == 1) {
-    const ulong hi = (ulong(t.x) << 32) | t.y;
-    const ulong bits = L.off ? (hi << L.off) | ((ulong(t.z) << L.off) >> 32) : hi;
-    _Pragma("clang loop unroll(full)")
-    for (uint jj = 0; jj < 4u; ++jj) {
-      const uint st = uint(bits >> (44u - jj * L.h)) & 0xFFFFFu;
-      const half2 p = pmcgx_lut ? pmcgx_lut[st] : tf_e8_pmcgx_pair(st);
-      w[2u * jj] = WT(p.x);
-      w[2u * jj + 1u] = WT(p.y);
+    if (L.h <= 4u) {
+      const uint w32 = L.off ? ((t.x << L.off) | (t.y >> (32u - L.off))) : t.x;
+      _Pragma("clang loop unroll(full)")
+      for (uint jj = 0; jj < 4u; ++jj) {
+        const uint st = (w32 >> (12u - jj * L.h)) & 0xFFFFFu;
+        const half2 p = pmcgx_lut ? pmcgx_lut[st] : tf_e8_pmcgx_pair(st);
+        w[2u * jj] = WT(p.x);
+        w[2u * jj + 1u] = WT(p.y);
+      }
+    } else {
+      const ulong hi = (ulong(t.x) << 32) | t.y;
+      const ulong bits = L.off ? (hi << L.off) | ((ulong(t.z) << L.off) >> 32) : hi;
+      _Pragma("clang loop unroll(full)")
+      for (uint jj = 0; jj < 4u; ++jj) {
+        const uint st = uint(bits >> (44u - jj * L.h)) & 0xFFFFFu;
+        const half2 p = pmcgx_lut ? pmcgx_lut[st] : tf_e8_pmcgx_pair(st);
+        w[2u * jj] = WT(p.x);
+        w[2u * jj + 1u] = WT(p.y);
+      }
     }
   } else if constexpr (K == 5) {
-    const ulong hi = (ulong(t.x) << 32) | t.y;
-    const ulong bits = L.off ? (hi << L.off) | ((ulong(t.z) << L.off) >> 32) : hi;
-    _Pragma("clang loop unroll(full)")
-    for (uint jj = 0; jj < 4u; ++jj) {
-      const uint st = uint(bits >> (44u - jj * L.h)) & 0xFFFFFu;
-      const vec<WT, 2> q = tf_e8_pmul1x_int_pair<WT>(st);
-      w[2u * jj] = q.x;
-      w[2u * jj + 1u] = q.y;
+    if (L.h <= 4u) {
+      const uint w32 = L.off ? ((t.x << L.off) | (t.y >> (32u - L.off))) : t.x;
+      _Pragma("clang loop unroll(full)")
+      for (uint jj = 0; jj < 4u; ++jj) {
+        const uint st = (w32 >> (12u - jj * L.h)) & 0xFFFFFu;
+        const vec<WT, 2> q = tf_e8_pmul1x_int_pair<WT>(st);
+        w[2u * jj] = q.x;
+        w[2u * jj + 1u] = q.y;
+      }
+    } else {
+      const ulong hi = (ulong(t.x) << 32) | t.y;
+      const ulong bits = L.off ? (hi << L.off) | ((ulong(t.z) << L.off) >> 32) : hi;
+      _Pragma("clang loop unroll(full)")
+      for (uint jj = 0; jj < 4u; ++jj) {
+        const uint st = uint(bits >> (44u - jj * L.h)) & 0xFFFFFu;
+        const vec<WT, 2> q = tf_e8_pmul1x_int_pair<WT>(st);
+        w[2u * jj] = q.x;
+        w[2u * jj + 1u] = q.y;
+      }
     }
   } else tf_exlr8_v4_unpack(tag, t.x, t.y, t.z, lane, w);
 }
