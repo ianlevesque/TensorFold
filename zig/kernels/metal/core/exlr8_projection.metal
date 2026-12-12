@@ -104,6 +104,7 @@ inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L,
   else if constexpr (K == 1) {
     const ulong hi = (ulong(t.x) << 32) | t.y;
     const ulong bits = L.off ? (hi << L.off) | ((ulong(t.z) << L.off) >> 32) : hi;
+    _Pragma("clang loop unroll(full)")
     for (uint jj = 0; jj < 4u; ++jj) {
       const uint st = uint(bits >> (44u - jj * L.h)) & 0xFFFFFu;
       const half2 p = UseLut ? lut[st] : tf_e8_pmcgx_pair(st);
@@ -180,24 +181,73 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
         total[1][0] = fma(s, part[1][0], total[1][0]);
       }
     }
+  } else if (rows == 1 && (j.k & 131072u) == 0u) {
+    const device float* x_row = X + ulong(j.count ? members[j.members] >> 16 : 0u) * a.x_stride + j.x_col;
+    for (uint ib = 0; ib < j.blocks; ++ib) {
+      part[0][0] = part[1][0] = 0.0f;
+      const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
+      const device float* xb = x_row + ib * 128;
+      for (uint r = 0; r < 8; ++r) {
+        const uint3 now = next;
+        next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+        typename TfExlr8Weight<K>::Type w[8];
+        tf_exlr8_job_unpack<K, UseLut>(now, lane, j.k, L, w, lut);
+        const device float* x = xb + 16 * r + r0;
+        const float2 lo = *reinterpret_cast<const device float2*>(x);
+        const float2 hi = *reinterpret_cast<const device float2*>(x + 8);
+        part[0][0] = fma(float(w[3]), hi.y, fma(float(w[2]), hi.x, fma(float(w[1]), lo.y, fma(float(w[0]), lo.x, part[0][0]))));
+        part[1][0] = fma(float(w[7]), hi.y, fma(float(w[6]), hi.x, fma(float(w[5]), lo.y, fma(float(w[4]), lo.x, part[1][0]))));
+      }
+      run = later;
+      const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+      total[0][0] = fma(s, part[0][0], total[0][0]);
+      total[1][0] = fma(s, part[1][0], total[1][0]);
+    }
+  } else if (rows == 2 && (j.k & 131072u) == 0u) {
+    const device float* x_r0 = X + ulong(j.count ? members[j.members] >> 16 : 0u) * a.x_stride + j.x_col;
+    const device float* x_r1 = X + ulong(j.count ? members[j.members + 1] >> 16 : 1u) * a.x_stride + j.x_col;
+    for (uint ib = 0; ib < j.blocks; ++ib) {
+      part[0][0] = part[1][0] = part[0][1] = part[1][1] = 0.0f;
+      const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
+      const device float* xb0 = x_r0 + ib * 128;
+      const device float* xb1 = x_r1 + ib * 128;
+      for (uint r = 0; r < 8; ++r) {
+        const uint3 now = next;
+        next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+        typename TfExlr8Weight<K>::Type w[8];
+        tf_exlr8_job_unpack<K, UseLut>(now, lane, j.k, L, w, lut);
+        const float2 lo0 = *reinterpret_cast<const device float2*>(xb0 + 16 * r + r0);
+        const float2 hi0 = *reinterpret_cast<const device float2*>(xb0 + 16 * r + r0 + 8);
+        part[0][0] = fma(float(w[3]), hi0.y, fma(float(w[2]), hi0.x, fma(float(w[1]), lo0.y, fma(float(w[0]), lo0.x, part[0][0]))));
+        part[1][0] = fma(float(w[7]), hi0.y, fma(float(w[6]), hi0.x, fma(float(w[5]), lo0.y, fma(float(w[4]), lo0.x, part[1][0]))));
+        const float2 lo1 = *reinterpret_cast<const device float2*>(xb1 + 16 * r + r0);
+        const float2 hi1 = *reinterpret_cast<const device float2*>(xb1 + 16 * r + r0 + 8);
+        part[0][1] = fma(float(w[3]), hi1.y, fma(float(w[2]), hi1.x, fma(float(w[1]), lo1.y, fma(float(w[0]), lo1.x, part[0][1]))));
+        part[1][1] = fma(float(w[7]), hi1.y, fma(float(w[6]), hi1.x, fma(float(w[5]), lo1.y, fma(float(w[4]), lo1.x, part[1][1]))));
+      }
+      run = later;
+      const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+      total[0][0] = fma(s, part[0][0], total[0][0]);
+      total[1][0] = fma(s, part[1][0], total[1][0]);
+      total[0][1] = fma(s, part[0][1], total[0][1]);
+      total[1][1] = fma(s, part[1][1], total[1][1]);
+    }
   } else {
     for (uint ib = 0; ib < j.blocks; ++ib) {
       threadgroup float* tile = alternate && (ib & 1) ? zs : xs;
-      for (uint i = tid; i < R * 128; i += 256) {
+      for (uint i = tid; i < rows * 128; i += 256) {
         const uint rr = i / 128;
-        tile[i] = rr < rows
-            ? tf_exlr8_v4_activation(j.k, X[ulong(j.count ? members[j.members + rr] >> 16 : rr) * a.x_stride + j.x_col + ib * 128 + i % 128])
-            : 0.0f;
+        tile[i] = tf_exlr8_v4_activation(j.k, X[ulong(j.count ? members[j.members + rr] >> 16 : rr) * a.x_stride + j.x_col + ib * 128 + i % 128]);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint i = 0; i < R; ++i) part[0][i] = part[1][i] = 0.0f;
+      for (uint i = 0; i < rows; ++i) part[0][i] = part[1][i] = 0.0f;
       const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
       for (uint r = 0; r < 8; ++r) {
         const uint3 now = next;
         next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
         typename TfExlr8Weight<K>::Type w[8];
         tf_exlr8_job_unpack<K, UseLut>(now, lane, j.k, L, w, lut);
-        for (uint i = 0; i < R; ++i) {
+        for (uint i = 0; i < rows; ++i) {
           const threadgroup float* x = tile + i * 128 + 16 * r + r0;
           const float2 lo = *reinterpret_cast<const threadgroup float2*>(x);
           const float2 hi = *reinterpret_cast<const threadgroup float2*>(x + 8);
@@ -208,7 +258,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
       run = later;
       // The input block's scale goes on its partial sums, between 128-wide stages.
       const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
-      for (uint i = 0; i < R; ++i) {
+      for (uint i = 0; i < rows; ++i) {
         total[0][i] = fma(s, part[0][i], total[0][i]);
         total[1][i] = fma(s, part[1][i], total[1][i]);
       }
@@ -216,7 +266,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
     }
   }
   if (alternate) zs = (j.blocks & 1) ? zs : xs;
-  for (uint i = 0; i < R; ++i) {
+  for (uint i = 0; i < rows; ++i) {
     for (uint c = 0; c < 2; ++c) {
       float v = total[c][i];
       v += simd_shuffle_xor(v, ushort(1));
@@ -347,7 +397,7 @@ inline void tf_exlr8_split(const device float* X, const device uchar* W, const d
       case 3: tf_exlr8_job<3, R>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs); break;       \
       case 4: tf_exlr8_job<4, R>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs); break;       \
       default:                                                                                                       \
-        if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_job<1, R, true>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs, lut); \
+        if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_job<1, R, false>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs, lut); \
         else if (j.k & 65536u) tf_exlr8_job<0, R>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs); \
         break;                                                                                                       \
     }                                                                                                                \
@@ -377,7 +427,7 @@ TF_EXLR8_RESERVE_256 void tf_exlr8_project_16(const device float* X [[buffer(0)]
     case 3: tf_exlr8_job<3, 16>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs); break;
     case 4: tf_exlr8_job<4, 16>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs); break;
     default:
-      if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_job<1, 16, true>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs, lut);
+      if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_job<1, 16, false>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs, lut);
       else if (j.k & 65536u) tf_exlr8_job<0, 16>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs);
       break;
   }
@@ -398,7 +448,7 @@ TF_EXLR8_RESERVE_256 void tf_exlr8_project_16(const device float* X [[buffer(0)]
       case 3: tf_exlr8_split<3, R, S>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs); break; \
       case 4: tf_exlr8_split<4, R, S>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs); break; \
       default:                                                                                                       \
-        if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_split<1, R, S, true>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs, lut); \
+        if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_split<1, R, S, false>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs, lut); \
         else if (j.k & 65536u) tf_exlr8_split<0, R, S>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs); \
         break;                                                                                                       \
     }                                                                                                                \
@@ -408,6 +458,7 @@ TF_EXLR8_SPLIT(1, 4)
 TF_EXLR8_SPLIT(2, 2)
 TF_EXLR8_SPLIT(2, 4)
 TF_EXLR8_SPLIT(4, 2)
+TF_EXLR8_SPLIT(8, 2)
 
 // r = (x * s) H0 for one row's 128-block of one slot, s = signs times an optional fp16 per-channel scale.
 kernel void tf_exlr8_rotate(const device uchar* X [[buffer(0)]], const device char* signs [[buffer(1)]],

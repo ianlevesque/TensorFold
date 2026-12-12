@@ -103,6 +103,7 @@ kernel void tf_exlr8_prompt(const device float* X [[buffer(0)]], const device uc
 }
 
 // NAX Tensor Unit prompt projection supporting both legacy mcg (K=2..4) and EXLR8 v4 pmcgx E4M3 (0x10200u, k1p5/k2).
+// Aliases {xs, ws} (14,848 B) with zs (16,384 B) so total threadgroup memory is 16.0 KiB (2 TGs/core on M5 Ultra).
 kernel void tf_exlr8_prompt_nax(const device float* X [[buffer(0)]], const device uchar* W [[buffer(1)]],
                                 const device ulong* bases [[buffer(2)]], const device half* halves [[buffer(3)]],
                                 const device char* signs [[buffer(4)]], const device TfExlr8Job* jobs [[buffer(5)]],
@@ -111,9 +112,11 @@ kernel void tf_exlr8_prompt_nax(const device float* X [[buffer(0)]], const devic
                                 uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]],
                                 uint2 tg [[threadgroup_position_in_grid]]) {
-  alignas(16) threadgroup bfloat xs[TF_PR * TF_PLD];
-  alignas(16) threadgroup bfloat ws[8 * 16 * TF_WLD];
-  threadgroup float zs[TF_PR * 128];
+  (void)lut;
+  alignas(16) threadgroup uchar tg_raw[TF_PR * 128 * sizeof(float)];
+  threadgroup bfloat* xs = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+  threadgroup bfloat* ws = reinterpret_cast<threadgroup bfloat*>(tg_raw + TF_PR * TF_PLD * sizeof(bfloat));
+  threadgroup float* zs = reinterpret_cast<threadgroup float*>(tg_raw);
   const TfExlr8Job j = jobs[tg.x];
   const uint row0 = j.count ? 0u : TF_PR * tg.y;
   if (!j.count && row0 >= a.rows) return;
@@ -165,7 +168,7 @@ kernel void tf_exlr8_prompt_nax(const device float* X [[buffer(0)]], const devic
         const uint3 now = next_words;
         next_words = tf_exlr8_job_words<1>(
             reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
-        tf_exlr8_job_unpack<1, true>(now, lane, j.k, L, w, lut);
+        tf_exlr8_job_unpack<1, false>(now, lane, j.k, L, w);
       } else {
         const device uint* tile = reinterpret_cast<const device uint*>(run + (8 * r + sg) * TB);
         switch (j.k) {
@@ -174,6 +177,7 @@ kernel void tf_exlr8_prompt_nax(const device float* X [[buffer(0)]], const devic
           default: tf_exlr8_decode<4>(tile, lane, w); break;
         }
       }
+      TF_UNROLL
       for (uint n = 0; n < 8; ++n) {
         const uint in = 2 * (lane % 4) + (n & 1) + 8 * ((n >> 1) & 1), out = lane / 4 + 8 * (n >> 2);
         w16[out * TF_WLD + in] = bfloat(float(w[n]));
@@ -197,6 +201,7 @@ kernel void tf_exlr8_prompt_nax(const device float* X [[buffer(0)]], const devic
     for (uint h = 0; h < 2; ++h)
       for (short e = 0; e < 8; ++e) total[h][e] = fma(s, part[h][e], total[h][e]);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint h = 0; h < 2; ++h)
     for (short e = 0; e < 8; ++e) {
       const uint out = 16 * sg + home.y + (e >> 2) * 8, row = 16 * h + home.x + TF_COL(e);
@@ -219,6 +224,126 @@ kernel void tf_exlr8_prompt_nax(const device float* X [[buffer(0)]], const devic
       if (j.out_scale != TF_NONE) scale *= float(halves[j.out_scale + c]);
       if (j.out_sign != TF_NONE) scale *= float(signs[j.out_sign + c]);
       tf_exlr8_store(Y, row + c, v[q] * scale, a.y_f32);
+    }
+  }
+}
+
+// 64-row NAX prompt projection for non-member dense/shared EXLR8 projections: decodes each weight tile ONCE per 64 rows.
+constant constexpr int TF_PR64 = 64;
+kernel void tf_exlr8_prompt_nax64(const device float* X [[buffer(0)]], const device uchar* W [[buffer(1)]],
+                                  const device ulong* bases [[buffer(2)]], const device half* halves [[buffer(3)]],
+                                  const device char* signs [[buffer(4)]], const device TfExlr8Job* jobs [[buffer(5)]],
+                                  constant TfExlr8Rows& a [[buffer(6)]], device uchar* Y [[buffer(7)]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]],
+                                  uint2 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup uchar tg_raw[24576];
+  threadgroup bfloat* xs = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+  threadgroup bfloat* ws = reinterpret_cast<threadgroup bfloat*>(tg_raw + TF_PR64 * TF_PLD * sizeof(bfloat));
+  threadgroup float* zs = reinterpret_cast<threadgroup float*>(tg_raw);
+  const TfExlr8Job j = jobs[tg.x];
+  const uint row0 = uint(TF_PR64) * tg.y;
+  if (row0 >= a.rows) return;
+  const uint rows = min(a.rows - row0, uint(TF_PR64));
+  const bool pmcgx = (j.k & 0x3FF00u) == 0x10200u;
+  const TfExlr8Lane L = pmcgx ? tf_exlr8_lane(j.k, lane) : TfExlr8Lane{0, 0, 0, 0, 0};
+  const uint TB = pmcgx ? 16u * L.h : 32u * j.k;
+  const short2 home = tfp::frag_home(ushort(lane));
+  threadgroup bfloat* w16 = ws + sg * 16 * TF_WLD;
+  tfp::frag<float> total[4] = {
+      tfp::frag<float>(0.0f), tfp::frag<float>(0.0f),
+      tfp::frag<float>(0.0f), tfp::frag<float>(0.0f),
+  };
+  const device uchar* run = j.blocks ? W + bases[j.base] : W;
+  uint3 next_words = (pmcgx && j.blocks)
+      ? tf_exlr8_job_words<1>(reinterpret_cast<const device uint*>(run + sg * TB), lane, L)
+      : uint3(0u);
+  for (uint ib = 0; ib < j.blocks; ++ib) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < uint(TF_PR64) * 128; i += 256) {
+      const uint rr = i / 128;
+      xs[rr * TF_PLD + i % 128] = rr < rows
+          ? bfloat(tf_exlr8_v4_activation(j.k, X[ulong(row0 + rr) * a.x_stride + j.x_col + ib * 128 + i % 128]))
+          : bfloat(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
+    tfp::frag<float> part[4] = {
+        tfp::frag<float>(0.0f), tfp::frag<float>(0.0f),
+        tfp::frag<float>(0.0f), tfp::frag<float>(0.0f),
+    };
+    for (uint r = 0; r < 8; ++r) {
+      half w[8];
+      if (pmcgx) {
+        const uint3 now = next_words;
+        next_words = tf_exlr8_job_words<1>(
+            reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+        tf_exlr8_job_unpack<1, false>(now, lane, j.k, L, w);
+      } else {
+        const device uint* tile = reinterpret_cast<const device uint*>(run + (8 * r + sg) * TB);
+        switch (j.k) {
+          case 2: tf_exlr8_decode<2>(tile, lane, w); break;
+          case 3: tf_exlr8_decode<3>(tile, lane, w); break;
+          default: tf_exlr8_decode<4>(tile, lane, w); break;
+        }
+      }
+      TF_UNROLL
+      for (uint n = 0; n < 8; ++n) {
+        const uint in = 2 * (lane % 4) + (n & 1) + 8 * ((n >> 1) & 1), out = lane / 4 + 8 * (n >> 2);
+        w16[out * TF_WLD + in] = bfloat(float(w[n]));
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      tfp::frag<bfloat> wt, x0, x1, x2, x3;
+#ifndef TF_SIMD_FRAGS
+      tfp::frag_get_tg(wt, w16, TF_WLD, 0, 0, home);
+      tfp::frag_get_tg(x0, xs, TF_PLD, 0, 16 * r, home);
+      tfp::frag_get_tg(x1, xs, TF_PLD, 16, 16 * r, home);
+      tfp::frag_get_tg(x2, xs, TF_PLD, 32, 16 * r, home);
+      tfp::frag_get_tg(x3, xs, TF_PLD, 48, 16 * r, home);
+#else
+      tfp::frag_get(wt, w16, TF_WLD, 0, 0, home);
+      tfp::frag_get_t(x0, xs, TF_PLD, 0, 16 * r, home);
+      tfp::frag_get_t(x1, xs, TF_PLD, 16, 16 * r, home);
+      tfp::frag_get_t(x2, xs, TF_PLD, 32, 16 * r, home);
+      tfp::frag_get_t(x3, xs, TF_PLD, 48, 16 * r, home);
+#endif
+      tfp::mma_16x32<false, true>(part[0], part[1], wt, x0, x1);
+      tfp::mma_16x32<false, true>(part[2], part[3], wt, x2, x3);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    run = later;
+    const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+    for (uint h = 0; h < 4; ++h)
+      for (short e = 0; e < 8; ++e) total[h][e] = fma(s, part[h][e], total[h][e]);
+  }
+  const float block = j.out_block == TF_NONE ? 1.0f : float(halves[j.out_block]);
+  for (uint half_batch = 0; half_batch < 2; ++half_batch) {
+    const uint base_r = 32 * half_batch;
+    if (base_r >= rows) break;
+    const uint sub_rows = min(32u, rows - base_r);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 0; h < 2; ++h)
+      for (short e = 0; e < 8; ++e) {
+        const uint out = 16 * sg + home.y + (e >> 2) * 8, row = 16 * h + home.x + TF_COL(e);
+        zs[row * 128 + out] = total[2 * half_batch + h][e];
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = sg; i < sub_rows; i += 8) {
+      float v[4];
+      for (uint q = 0; q < 4; ++q) v[q] = zs[i * 128 + lane + 32 * q];
+      const ulong row = ulong(row0 + base_r + i) * a.y_stride + j.y_col;
+      if (j.raw) {
+        for (uint q = 0; q < 4; ++q) reinterpret_cast<device float*>(Y)[row + lane + 32 * q] = v[q];
+        continue;
+      }
+      tf_exlr8_fwht(v, lane);
+      for (uint q = 0; q < 4; ++q) {
+        const uint c = lane + 32 * q;
+        float scale = block * 0.0078125f;
+        if (j.out_scale != TF_NONE) scale *= float(halves[j.out_scale + c]);
+        if (j.out_sign != TF_NONE) scale *= float(signs[j.out_sign + c]);
+        tf_exlr8_store(Y, row + c, v[q] * scale, a.y_f32);
+      }
     }
   }
 }

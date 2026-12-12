@@ -18,7 +18,7 @@ const Config = config.Config;
 const Tensor = store.Tensor;
 const Proj = ex.experts.Proj;
 
-pub const max_sub_rows: u32 = 1;
+pub const max_sub_rows: u32 = 8;
 pub const small_max_experts: u32 = 1024;
 pub const nax_max_tiles: u32 = 4096;
 pub const small_gu_cap: u32 = small_max_experts * 48; // 24 gate + 24 up jobs per 1..4-row tail expert
@@ -1085,7 +1085,7 @@ fn encodeSharedLocal(
         .count = 2 * lx.local_sh_halves,
         .blocks = hidden_blocks,
     };
-    if (sc.rows >= 8) {
+    if (sc.rows >= 16) {
         try pp.encodeNax(&rt.prompt_pipes, e, .{ .buf = rt.sh_rot_in }, gu_tables, .{ .buf = rt.sh_gu }, sc.rows, c.hidden, 2 * sh_inter, false, null);
     } else {
         try op.encodeProject(&rt.pipes, e, .{ .buf = rt.sh_rot_in }, gu_tables, .{ .buf = rt.sh_gu }, sc.rows, c.hidden, 2 * sh_inter, false, null);
@@ -1118,7 +1118,7 @@ fn encodeSharedLocal(
         .count = hidden_blocks,
         .blocks = lx.local_sh_halves,
     };
-    if (sc.rows >= 8) {
+    if (sc.rows >= 16) {
         try pp.encodeNax(&rt.prompt_pipes, e, .{ .buf = rt.sh_rot_act }, down_tables, .{ .buf = rt.sh_z }, sc.rows, sh_inter, c.hidden, true, null);
     } else {
         try op.encodeProject(&rt.pipes, e, .{ .buf = rt.sh_rot_act }, down_tables, .{ .buf = rt.sh_z }, sc.rows, sh_inter, c.hidden, true, null);
