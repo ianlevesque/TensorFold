@@ -70,11 +70,18 @@ pub const Geometry = struct {
     shared_intermediate: ?usize = null,
 
     pub fn parse(meta: std.json.ObjectMap) !Geometry {
-        if (meta.get("model")) |model| if (!std.mem.eql(u8, try string(model), "GlmMoeDsaForCausalLM")) {
-            for ([_][]const u8{ "hidden_size", "moe_intermediate_size", "n_routed_experts", "num_hidden_layers", "first_moe_layer" }) |key| {
-                if (!meta.contains(key)) return error.MissingExlr8Geometry;
-            }
-        };
+        const format_raw = if (meta.get("format")) |f| try string(f) else "";
+        const contents_raw = if (meta.get("contents")) |c| try string(c) else "";
+        const is_non_moe_file = std.mem.eql(u8, contents_raw, "vocab") or
+            std.mem.eql(u8, contents_raw, "dense") or
+            std.mem.eql(u8, format_raw, "exlr8-v4-manifest");
+        if (!is_non_moe_file) {
+            if (meta.get("model")) |model| if (!std.mem.eql(u8, try string(model), "GlmMoeDsaForCausalLM")) {
+                for ([_][]const u8{ "hidden_size", "moe_intermediate_size", "n_routed_experts", "num_hidden_layers", "first_moe_layer" }) |key| {
+                    if (!meta.contains(key)) return error.MissingExlr8Geometry;
+                }
+            };
+        }
         const g: Geometry = .{
             .hidden = try number(meta, "hidden_size", 6144),
             .intermediate = try number(meta, "moe_intermediate_size", 2048),
