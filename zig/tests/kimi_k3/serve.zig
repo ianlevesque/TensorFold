@@ -293,7 +293,7 @@ pub fn main(init: std.process.Init) !void {
         try std.testing.expectApproxEqAbs(@as(f32, 5.5), two_odd_b, 1e-3);
         try std.testing.expectApproxEqAbs(@as(f32, 3.0), two_a_f32, 1e-3);
         try std.testing.expectApproxEqAbs(@as(f32, 6.5), two_b_f32, 1e-3);
-        std.debug.print("PAIR_300_FAST_SEAMS PASS: 300+2 in-encoder BF16-wire seams exact in {d:.2} ms (sum={d:.2}, two={d:.2}/{d:.2})\n", .{ seams_ms, first_f32, two_a_f32, two_b_f32 });
+        std.debug.print("PAIR_300_FAST_SEAMS PASS: 300+2 BF16-wire seams exact in {d:.2} ms (sum={d:.2}, two={d:.2}/{d:.2})\n", .{ seams_ms, first_f32, two_a_f32, two_b_f32 });
     }
 
     // Verify EXLR8 4 MiB pmcgx_lut initialization and fused k3_situ_rotate bit-exactness vs situ_mul + tf_exlr8_rotate

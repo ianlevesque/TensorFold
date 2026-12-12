@@ -161,7 +161,7 @@ pub const Pair = struct {
         errdefer posted_ev.deinit();
         const landed_ev = try device.sharedEvent();
         errdefer landed_ev.deinit();
-        const use_shared_events = platform.environment.read(bool, "TF_PAIR_SHARED_EVENT", false) catch false;
+        const use_shared_events = platform.environment.read(bool, "TF_PAIR_SHARED_EVENT", true) catch true;
         const p = try gpa.create(Pair);
         p.* = .{
             .benchmark_allocator = gpa,
@@ -239,7 +239,7 @@ pub const Pair = struct {
         errdefer posted_ev.deinit();
         const landed_ev = try device.sharedEvent();
         errdefer landed_ev.deinit();
-        const use_shared_events = platform.environment.read(bool, "TF_PAIR_SHARED_EVENT", false) catch false;
+        const use_shared_events = platform.environment.read(bool, "TF_PAIR_SHARED_EVENT", true) catch true;
         const p = try gpa.create(Pair);
         p.* = .{
             .benchmark_allocator = gpa,
