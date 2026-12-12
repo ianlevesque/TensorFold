@@ -27,14 +27,14 @@ pub const Slot = struct {
 
 const dspark_prior = [_]f64{ 0.78, 0.72, 0.68, 0.64, 0.60, 0.56, 0.52 };
 const dspark_window_costs = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 110.0 },
-    .{ .width = 2, .ms = 112.0 },
-    .{ .width = 3, .ms = 114.0 },
-    .{ .width = 4, .ms = 116.0 },
-    .{ .width = 5, .ms = 118.0 },
-    .{ .width = 6, .ms = 120.0 },
-    .{ .width = 7, .ms = 122.0 },
-    .{ .width = 8, .ms = 124.0 },
+    .{ .width = 1, .ms = 210.0 },
+    .{ .width = 2, .ms = 234.0 },
+    .{ .width = 3, .ms = 255.0 },
+    .{ .width = 4, .ms = 274.0 },
+    .{ .width = 5, .ms = 288.0 },
+    .{ .width = 6, .ms = 300.0 },
+    .{ .width = 7, .ms = 311.0 },
+    .{ .width = 8, .ms = 322.0 },
 };
 
 pub const Metal = struct {

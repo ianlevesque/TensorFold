@@ -999,27 +999,21 @@ fn encodeRoutedLocal(
             .{ .buf = rt.members },
             .{ .buf = rt.dispatch, .off = 0 },
         );
-        pp.encodeNax16PairIndirect(
-            &rt.prompt_pipes,
-            e,
-            .{ .buf = rt.rot_lat },
-            .{
-                .weights = lx.routed_weights,
-                .bases = lx.routed_bases,
-                .halves = lx.routed_halves,
-                .signs = lx.routed_signs,
-                .jobs = rt.jobs,
-                .jobs_off = small_gu_off,
-                .count = small_gu_cap,
-                .blocks = latent_blocks,
-            },
-            .{ .buf = rt.gu_buf },
-            c.latent,
-            2 * c.moe_inter,
-            false,
-            .{ .buf = rt.members },
-            .{ .buf = rt.dispatch, .off = 32 },
-        );
+        const small_gu_tables: op.Tables = .{
+            .weights = lx.routed_weights,
+            .bases = lx.routed_bases,
+            .halves = lx.routed_halves,
+            .signs = lx.routed_signs,
+            .jobs = rt.jobs,
+            .jobs_off = small_gu_off,
+            .count = small_gu_cap,
+            .blocks = latent_blocks,
+        };
+        if (rn > 16) {
+            pp.encodeNax16PairIndirect(&rt.prompt_pipes, e, .{ .buf = rt.rot_lat }, small_gu_tables, .{ .buf = rt.gu_buf }, c.latent, 2 * c.moe_inter, false, .{ .buf = rt.members }, .{ .buf = rt.dispatch, .off = 32 });
+        } else {
+            pp.encodeNax16Indirect(&rt.prompt_pipes, e, .{ .buf = rt.rot_lat }, small_gu_tables, .{ .buf = rt.gu_buf }, c.latent, 2 * c.moe_inter, false, .{ .buf = rt.members }, .{ .buf = rt.dispatch, .off = 32 });
+        }
         if (rn >= 17) {
             pp.encodeNaxPairIndirect(
                 &rt.prompt_pipes,
@@ -1107,27 +1101,21 @@ fn encodeRoutedLocal(
             .{ .buf = rt.members },
             .{ .buf = rt.dispatch, .off = 16 },
         );
-        pp.encodeNax16PairIndirect(
-            &rt.prompt_pipes,
-            e,
-            .{ .buf = rt.rot_act },
-            .{
-                .weights = lx.routed_weights,
-                .bases = lx.routed_bases,
-                .halves = lx.routed_halves,
-                .signs = lx.routed_signs,
-                .jobs = rt.jobs,
-                .jobs_off = small_down_off,
-                .count = small_down_cap,
-                .blocks = halves,
-            },
-            .{ .buf = rt.z_buf },
-            c.moe_inter,
-            c.latent,
-            true,
-            .{ .buf = rt.members },
-            .{ .buf = rt.dispatch, .off = 48 },
-        );
+        const small_down_tables: op.Tables = .{
+            .weights = lx.routed_weights,
+            .bases = lx.routed_bases,
+            .halves = lx.routed_halves,
+            .signs = lx.routed_signs,
+            .jobs = rt.jobs,
+            .jobs_off = small_down_off,
+            .count = small_down_cap,
+            .blocks = halves,
+        };
+        if (rn > 16) {
+            pp.encodeNax16PairIndirect(&rt.prompt_pipes, e, .{ .buf = rt.rot_act }, small_down_tables, .{ .buf = rt.z_buf }, c.moe_inter, c.latent, true, .{ .buf = rt.members }, .{ .buf = rt.dispatch, .off = 48 });
+        } else {
+            pp.encodeNax16Indirect(&rt.prompt_pipes, e, .{ .buf = rt.rot_act }, small_down_tables, .{ .buf = rt.z_buf }, c.moe_inter, c.latent, true, .{ .buf = rt.members }, .{ .buf = rt.dispatch, .off = 48 });
+        }
         if (rn >= 17) {
             pp.encodeNaxPairIndirect(
                 &rt.prompt_pipes,

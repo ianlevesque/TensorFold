@@ -454,10 +454,11 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
     const uint small_total = uint(small_off[local_n]);
     const uint nax_total = uint(nax_off[local_n]);
     const uint wide_total = uint(wide_off[local_n]);
+    const uint pair_small = (a.rows > 16u) ? 2u : 1u;
     dispatch[0] = one_total * 2u * a.halves, dispatch[1] = 1u, dispatch[2] = 1u, dispatch[3] = 0u;
     dispatch[4] = one_total * a.latent_blocks, dispatch[5] = 1u, dispatch[6] = 1u, dispatch[7] = 0u;
-    dispatch[8] = small_total * a.halves, dispatch[9] = 1u, dispatch[10] = 1u, dispatch[11] = 0u;
-    dispatch[12] = small_total * (a.latent_blocks / 2u), dispatch[13] = 1u, dispatch[14] = 1u, dispatch[15] = 0u;
+    dispatch[8] = small_total * (2u * a.halves / pair_small), dispatch[9] = 1u, dispatch[10] = 1u, dispatch[11] = 0u;
+    dispatch[12] = small_total * (a.latent_blocks / pair_small), dispatch[13] = 1u, dispatch[14] = 1u, dispatch[15] = 0u;
     dispatch[16] = nax_total * a.halves, dispatch[17] = 1u, dispatch[18] = 1u, dispatch[19] = 0u;
     dispatch[20] = nax_total * (a.latent_blocks / 2u), dispatch[21] = 1u, dispatch[22] = 1u, dispatch[23] = 0u;
     dispatch[24] = wide_total * 2u * a.halves, dispatch[25] = 1u, dispatch[26] = 1u, dispatch[27] = 0u;
