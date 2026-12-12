@@ -14,6 +14,7 @@ const Buf = struct { name: []const u8, bytes: usize };
 /// Activations for up to `rows_max` rows (32-row tiles for the MMA kernels); shared and untracked buffers.
 pub const Scratch = struct {
     rows_max: u32,
+    score_stride: u32 = 0,
     rows: u32 = 0,
     nseg: u32 = 0,
     ids: mtl.Buffer,
@@ -55,15 +56,28 @@ pub const Scratch = struct {
     logits: mtl.Buffer,
     tokens: mtl.Buffer,
     part: mtl.Buffer,
+    dk: mtl.Buffer,
+    dq: mtl.Buffer,
+    dw: mtl.Buffer,
+    dsa_scores: mtl.Buffer,
+    dsa_lists: mtl.Buffer,
+    dsa_nkeys: mtl.Buffer,
 
     pub fn init(device: mtl.Device, c: *const Config, rows_max: u32) !Scratch {
+        return initWithCtx(device, c, rows_max, 4096);
+    }
+
+    pub fn initWithCtx(device: mtl.Device, c: *const Config, rows_max: u32, max_ctx: u32) !Scratch {
         const R: usize = (rows_max + 31) / 32 * 32;
+        const dsa = c.dsa;
+        const dsa_stride: usize = if (dsa != null) ((@as(usize, max_ctx) + 255) / 256 * 256) else 0;
         const H: usize = c.hidden;
         const W: usize = c.kdaWidth();
         const P = R * c.topk;
         const heads: usize = c.mla_heads;
         var s: Scratch = undefined;
         s.rows_max = rows_max;
+        s.score_stride = @intCast(dsa_stride);
         s.rows = 0;
         s.nseg = 0;
         const sizes = .{
@@ -87,6 +101,12 @@ pub const Scratch = struct {
             .{ "sh", R * H * 2 },                                                 .{ "dact", R * c.dense_inter * 2 },
             .{ "logits", R * c.vocab * 2 },                                       .{ "tokens", R * 4 },
             .{ "part", kernels.partFloats(rows_max) * 4 },
+            .{ "dk", if (dsa) |d| R * d.dim * 2 else 16 },
+            .{ "dq", if (dsa) |d| R * d.heads * d.dim * 2 else 16 },
+            .{ "dw", if (dsa) |d| R * d.heads * 2 else 16 },
+            .{ "dsa_scores", if (dsa != null) R * dsa_stride * 4 else 16 },
+            .{ "dsa_lists", if (dsa) |d| R * d.topk * 4 else 16 },
+            .{ "dsa_nkeys", if (dsa != null) R * 4 else 16 },
         };
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
         inline for (sizes) |b| @field(s, b[0]) = try device.buffer(@max(b[1], 16), opts);

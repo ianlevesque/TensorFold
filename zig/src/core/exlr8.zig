@@ -12,3 +12,5 @@ pub const pack = @import("exlr8_pack.zig");
 pub const release = @import("exlr8_release.zig");
 pub const safetensors = @import("safetensors.zig");
 pub const xxhash64 = @import("xxhash64.zig");
+pub const profiles = @import("exlr8_profiles.zig");
+pub const profile_file = @import("exlr8_profile_file.zig");

@@ -70,11 +70,11 @@ test "K3.1 requires DSA and cannot be hidden behind K3 identity or a null config
 
 test "K3.1 cap includes prefix and every speculative or prompt row without overflow" {
     const c = try config.parse(std.testing.allocator, k31_fixture);
-    try c.checkEnd(0, 2047);
-    try c.checkEnd(2046, 1);
-    try std.testing.expectError(error.K31ContextLimit, c.checkEnd(0, 2048));
-    try std.testing.expectError(error.K31ContextLimit, c.checkEnd(2047, 1));
-    try std.testing.expectError(error.K31ContextLimit, c.checkEnd(2000, 48));
+    try c.checkEnd(0, 1_048_576);
+    try c.checkEnd(1_048_575, 1);
+    try std.testing.expectError(error.K31ContextLimit, c.checkEnd(0, 1_048_577));
+    try std.testing.expectError(error.K31ContextLimit, c.checkEnd(1_048_576, 1));
+    try std.testing.expectError(error.K31ContextLimit, c.checkEnd(1_048_540, 48));
     try std.testing.expectError(error.K31ContextLimit, c.checkEnd(std.math.maxInt(u32), 1));
     const legacy = config.Config{};
     try legacy.checkEnd(65536, 32);

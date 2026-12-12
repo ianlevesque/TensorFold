@@ -3,9 +3,9 @@ const std = @import("std");
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 
-pub const prefix_limit: u32 = 2047;
+pub const prefix_limit: u32 = 1_048_576;
 pub const Indexer = struct { heads: u32 = 32, dim: u32 = 128, topk: u32 = 2048 };
-pub const limit_message = "Kimi K3.1 supports at most 2047 total evaluated tokens, including the cached prefix and reply";
+pub const limit_message = "Kimi K3.1 supports at most 1048576 total evaluated tokens, including the cached prefix and reply";
 
 fn object(v: Value) !Object {
     return if (v == .object) v.object else error.BadK31Config;

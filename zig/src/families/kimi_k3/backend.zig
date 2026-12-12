@@ -1,13 +1,17 @@
-//! K3's resident graph in the existing lane core: shared windows, exact recurrent rollback and independent slots.
+//! K3 / K3.1 resident graph in the lane core: shared windows, exact recurrent rollback, independent slots, and Pair TP=2.
 const std = @import("std");
 const mtl = @import("metal");
+const core = @import("core");
+const Pair = core.pair.Pair;
 const lanes = @import("lanes");
 const be = lanes.backend;
 const Graph = @import("graph.zig").Graph;
 const State = @import("state.zig").State;
 const round = @import("round.zig");
+const snapshot = @import("snapshot.zig");
+const follow = @import("follow.zig");
 const Kernels = @import("kernels.zig").Kernels;
-const gpu_rows: usize = 256;
+pub const gpu_rows: u32 = 256;
 pub const window: u32 = 16;
 pub const Slot = struct { stream: ?*lanes.Stream = null, first: usize = 0, verified: usize = 0, start: u32 = 0 };
 
@@ -17,6 +21,7 @@ pub const Metal = struct {
     device: mtl.Device,
     queue: mtl.Queue,
     k: *const Kernels,
+    pair: ?*Pair = null,
     state: State,
     scratch: round.Scratch,
     slots: []Slot,
@@ -26,18 +31,27 @@ pub const Metal = struct {
     answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
     next: u64 = 0,
     healthy: std.atomic.Value(bool) = .init(true),
+    cmd_words: std.ArrayList(u32) = .empty,
+    next_snap_id: u32 = 0,
+    peer_snaps: std.AutoHashMapUnmanaged(u32, *snapshot.Snap) = .empty,
 
     pub fn init(a: std.mem.Allocator, graph: *Graph, device: mtl.Device, queue: mtl.Queue, k: *const Kernels, streams: u32, capacity: u32, source_buffers: []const mtl.Buffer) !*Metal {
+        return initWithPair(a, graph, device, queue, k, null, streams, capacity, source_buffers);
+    }
+
+    pub fn initWithPair(a: std.mem.Allocator, graph: *Graph, device: mtl.Device, queue: mtl.Queue, k: *const Kernels, pair: ?*Pair, streams: u32, capacity: u32, source_buffers: []const mtl.Buffer) !*Metal {
         if (streams == 0 or streams > 8 or capacity == 0) return error.InvalidKimiCapacity;
         const m = try a.create(Metal);
         errdefer a.destroy(m);
         const c = graph.c;
+        const kh = graph.plan.kdaHeads(&c);
+        const local_heads = kh.hi - kh.lo;
         const layers = try a.alloc(u32, c.layers);
         defer a.free(layers);
         for (layers, 0..) |*li, i| li.* = @intCast(i);
-        var state = try State.init(a, device, c, .{ .slots = streams, .log_rows = window, .max_ctx = capacity }, layers, c.kda_heads);
+        var state = try State.init(a, device, c, .{ .slots = streams, .log_rows = window, .max_ctx = capacity }, layers, local_heads);
         errdefer state.deinit();
-        var scratch = try round.Scratch.init(device, &c, gpu_rows);
+        var scratch = try round.Scratch.initWithCtx(device, &c, gpu_rows, capacity);
         errdefer scratch.deinit();
         const slots = try a.alloc(Slot, streams);
         errdefer a.free(slots);
@@ -54,16 +68,34 @@ pub const Metal = struct {
         inline for (@typeInfo(round.Scratch).@"struct".field_names, @typeInfo(round.Scratch).@"struct".field_types) |f, T|
             if (T == mtl.Buffer) try buffers.append(a, @field(scratch, f));
         try buffers.append(a, last);
+        if (pair) |p| try buffers.append(a, p.wbuf);
         const resident = try device.residencySet(buffers.items.len);
         errdefer resident.deinit();
         for (buffers.items) |b| resident.add(b);
         resident.commit();
         queue.addResidencySet(resident);
-        m.* = .{ .a = a, .graph = graph, .device = device, .queue = queue, .k = k, .state = state, .scratch = scratch, .slots = slots, .last = last, .values = values, .resident = resident };
+        m.* = .{
+            .a = a,
+            .graph = graph,
+            .device = device,
+            .queue = queue,
+            .k = k,
+            .pair = pair,
+            .state = state,
+            .scratch = scratch,
+            .slots = slots,
+            .last = last,
+            .values = values,
+            .resident = resident,
+        };
         return m;
     }
 
     pub fn deinit(m: *Metal) void {
+        var it = m.peer_snaps.valueIterator();
+        while (it.next()) |s| s.*.deinit(m.a);
+        m.peer_snaps.deinit(m.a);
+        m.cmd_words.deinit(m.a);
         m.queue.removeResidencySet(m.resident);
         m.resident.deinit();
         m.last.deinit();
@@ -72,6 +104,23 @@ pub const Metal = struct {
         m.a.free(m.values);
         m.a.free(m.slots);
         m.a.destroy(m);
+    }
+
+    pub fn replicateSnapSave(m: *Metal, slot: u32, at: u32) !u32 {
+        const p = m.pair orelse return 0;
+        if (p.solo or p.rank != 0) return 0;
+        m.next_snap_id +%= 1;
+        if (m.next_snap_id == 0) m.next_snap_id = 1;
+        try follow.sendSnapSave(m, m.next_snap_id, slot, at);
+        return m.next_snap_id;
+    }
+
+    pub fn replicateSnapRestore(m: *Metal, peer_id: u32, slot: u32, at: u32) !void {
+        try follow.sendSnapRestore(m, peer_id, slot, at);
+    }
+
+    pub fn replicateSnapDrop(m: *Metal, peer_id: u32) void {
+        if (peer_id != 0) follow.sendSnapDrop(m, peer_id);
     }
 
     pub fn facts(m: *const Metal) lanes.Model {
@@ -94,6 +143,7 @@ pub const Metal = struct {
         return m.last.slice(u16, m.slots.len * v)[@as(usize, slot) * v ..][0..v];
     }
     pub fn acquire(m: *Metal, s: *lanes.Stream) !u32 {
+        if (m.pair) |p| if (!p.solo and p.rank != 0) return error.FollowsPeer;
         if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
         const cap = m.state.limits.max_ctx;
         if (s.prompt_len == 0 or s.prompt_len > cap or s.max_new > cap - s.prompt_len) return error.KimiContextLimit;
@@ -101,21 +151,28 @@ pub const Metal = struct {
         if (s.logprobs != null or s.prompt_logprobs != null) return error.KimiLogprobsUnsupported;
         for (s.prompt()) |id| if (id >= m.graph.c.vocab) return error.KimiTokenOutOfRange;
         for (m.slots, 0..) |*slot, i| if (slot.stream == null) {
-            m.state.reset(@intCast(i));
+            const si: u32 = @intCast(i);
+            try follow.sendReset(m, si);
+            m.state.reset(si);
             slot.* = .{ .stream = s };
             errdefer slot.* = .{};
             if (s.reuse.saved) |ptr| {
-                const snap: *const @import("snapshot.zig").Snap = @ptrCast(@alignCast(ptr));
-                try @import("snapshot.zig").restore(m, @intCast(i), snap, s.prompt(), @intCast(s.reuse.at));
+                const snap: *const snapshot.Snap = @ptrCast(@alignCast(ptr));
+                try snapshot.restore(m, si, snap, s.prompt(), @intCast(s.reuse.at));
             }
             s.cached = m.state.streams[i].pos;
             s.fill_at.store(m.state.streams[i].pos, .release);
-            return @intCast(i);
+            return si;
         };
         return error.KimiNoStreamSlot;
     }
 
     pub fn run(m: *Metal, segments: []const round.Segment, ids: []const u32) !void {
+        try follow.sendRun(m, segments, ids);
+        return m.runLocal(segments, ids);
+    }
+
+    pub fn runLocal(m: *Metal, segments: []const round.Segment, ids: []const u32) !void {
         if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
         for (ids) |id| if (id >= m.graph.c.vocab) return error.KimiTokenOutOfRange;
         try m.scratch.load(&m.state, segments, ids);
@@ -123,9 +180,22 @@ pub const Metal = struct {
         defer pool.pop();
         const cb = m.queue.commandBuffer();
         const encoder = cb.compute(.serial);
-        var local = @import("experts.zig").Local.all(m.k, &m.graph.c);
+        const ep = m.graph.plan.experts(&m.graph.c);
+        var local = @import("experts.zig").Local{ .k = m.k, .c = &m.graph.c, .first = ep.lo, .last = ep.hi };
+        const only_last = segments.len == 1 and segments[0].commit and segments[0].rows > 1;
         const stage: @import("forward.zig").Stage = .{ .first = 0, .last = m.graph.c.layers, .layers = m.graph.layers, .head = &m.graph.head, .embed = m.graph.head.embed };
-        stage.encode(.{ .k = m.k, .c = &m.graph.c, .sc = &m.scratch, .st = &m.state, .experts = local.experts() }, encoder, null) catch |err| {
+        stage.encode(.{
+            .k = m.k,
+            .c = &m.graph.c,
+            .sc = &m.scratch,
+            .st = &m.state,
+            .experts = local.experts(),
+            .pair = m.pair,
+            .plan = m.graph.plan,
+            .exlr8_rt = if (m.graph.exlr8_rt) |*rt| rt else null,
+            .exlr8_layers = m.graph.exlr8_layers.items,
+            .only_last_logits = only_last,
+        }, encoder, null) catch |err| {
             encoder.end();
             return err;
         };
@@ -136,6 +206,10 @@ pub const Metal = struct {
             m.healthy.store(false, .release);
             return error.KimiGpuFailed;
         }
+        if (m.pair) |p| if (p.gaveUp() != 0) {
+            m.healthy.store(false, .release);
+            return error.PairLinkFailed;
+        };
     }
 
     fn storeLast(m: *Metal, slot: u32, row: usize) void {
@@ -167,6 +241,7 @@ pub const Metal = struct {
         try m.run(&.{.{ .slot = slot, .rows = rows, .commit = true }}, s.prompt()[pos..end]);
         lanes.prefill_widths.completed(m.a, s, rows);
         m.storeLast(slot, rows - 1);
+        try follow.sendAdvance(m, slot, rows, true, rows);
         m.state.advance(slot, rows, true, rows);
         s.fill_at.store(@intCast(end), .release);
         if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null)
@@ -212,6 +287,7 @@ pub const Metal = struct {
         };
         try m.run(&.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token});
         m.storeLast(slot, 0);
+        try follow.sendAdvance(m, slot, 1, true, 1);
         m.state.advance(slot, 1, true, 1);
         return m.answer(try m.draw(s, m.logits(slot), pos, &.{}));
     }
@@ -253,9 +329,11 @@ pub const Metal = struct {
                 const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words ..][0..words] else &.{};
                 sampled.* = try m.draw(w.stream, all[row * vocab ..][0..vocab], w.positions[r], mask);
             }
-            // The lane core omits keep when the whole window lands, so publish that full window now.
-            m.storeLast(segment.slot, m.slots[segment.slot].first + o.sampled.len - 1);
-            windowPosition(&m.state, segment.slot, m.slots[segment.slot], @intCast(o.sampled.len));
+            const rec = m.slots[segment.slot];
+            const kept: u32 = @intCast(o.sampled.len);
+            m.storeLast(segment.slot, rec.first + o.sampled.len - 1);
+            try follow.sendWindowPos(m, segment.slot, rec.start, @intCast(rec.verified), kept);
+            windowPosition(&m.state, segment.slot, rec, kept);
         }
     }
     fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) !void {
@@ -268,8 +346,11 @@ pub const Metal = struct {
         }
         for (windows, paths) |w, path| {
             const slot = try m.find(w.stream);
-            m.storeLast(slot, m.slots[slot].first + path.len - 1);
-            windowPosition(&m.state, slot, m.slots[slot], @intCast(path.len));
+            const rec = m.slots[slot];
+            const kept: u32 = @intCast(path.len);
+            m.storeLast(slot, rec.first + path.len - 1);
+            try follow.sendWindowPos(m, slot, rec.start, @intCast(rec.verified), kept);
+            windowPosition(&m.state, slot, rec, kept);
             m.slots[slot].verified = 0;
         }
     }
@@ -282,6 +363,7 @@ pub const Metal = struct {
     fn release(ptr: *anyopaque, s: *lanes.Stream) void {
         const m = self(ptr);
         const slot = m.find(s) catch return;
+        follow.sendReset(m, slot) catch |err| std.log.err("kimi_k3: peer missed release({d}): {s}", .{ slot, @errorName(err) });
         m.state.reset(slot);
         m.slots[slot] = .{};
     }

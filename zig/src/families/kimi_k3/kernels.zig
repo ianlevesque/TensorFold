@@ -27,6 +27,23 @@ pub const MlaRow = extern struct { slot: u32, pos: u32 };
 pub const MlaArgs = extern struct { cache: u64, slot_keys: u32, heads: u32, head0: u32, rows: u32, q_stride: u32, kv_stride: u32, gate_stride: u32, out_stride: u32, eps: f32, scale: f32 };
 pub const FillArgs = extern struct { seed: u32, count: u32, kind: u32, e0: u32 };
 pub const ExpertPtrs = extern struct { w1p: u64, w1s: u64, w3p: u64, w3s: u64, w2p: u64, w2s: u64 };
+pub const DsaArgs = extern struct { cache: u64, rows: u32, slot_keys: u32, topk: u32, score_stride: u32, eps: f32, key_scale: f32, head_scale: f32, pad0: f32 = 0 };
+pub const Exlr8ExpertDesc = extern struct {
+    gate_k: [24]u32,
+    gate_base: [24]u32,
+    gate_chan: [24]u32,
+    gate_block: [24]u32,
+    up_k: [24]u32,
+    up_base: [24]u32,
+    up_chan: [24]u32,
+    up_block: [24]u32,
+    down_k: u32,
+    down_base: u32,
+    down_suh: u32,
+    down_block: u32,
+};
+pub const Exlr8JobsArgs = extern struct { rows: u32, halves: u32, latent_blocks: u32, topk: u32, first_e: u32, last_e: u32, gu_cap: u32, routed_scale: f32 };
+pub const SituArgs = extern struct { rows: u32, N: u32, check_where: u32, z_cols: u32, beta: f32, lin: f32 };
 
 pub const res_delta: u32 = 1;
 pub const res_prefix: u32 = 2;
@@ -82,6 +99,13 @@ pub const Kernels = struct {
     fill_u8: mtl.Pipeline,
     fp4_dequant: mtl.Pipeline,
     mma_peak: mtl.Pipeline,
+    dsa_key: mtl.Pipeline,
+    dsa_scores: mtl.Pipeline,
+    dsa_topk: mtl.Pipeline,
+    mla_attend_sparse: mtl.Pipeline,
+    mla_merge_sparse: mtl.Pipeline,
+    exlr8_moe_jobs: mtl.Pipeline,
+    situ_mul: mtl.Pipeline,
 
     pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
         var k: Kernels = undefined;
@@ -315,6 +339,72 @@ pub const Kernels = struct {
         e.setBuffer(out.buf, out.off, 0);
         e.setValue(a, 1);
         e.dispatchThreads(mtl.Size.of(a.count, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+
+    pub fn dsaKey(k: *const Kernels, e: mtl.ComputeEncoder, dk: Ref, w: Ref, b: Ref, rows_ref: Ref, a: DsaArgs) void {
+        e.setPipeline(k.dsa_key);
+        bind(e, .{ dk, w, b, rows_ref });
+        e.setValue(a, 4);
+        e.dispatchGroups(mtl.Size.of(a.rows, 1, 1), mtl.Size.of(32, 1, 1));
+    }
+
+    pub fn dsaScores(k: *const Kernels, e: mtl.ComputeEncoder, dq: Ref, dw: Ref, rows_ref: Ref, score: Ref, max_n: u32, a: DsaArgs) void {
+        e.setPipeline(k.dsa_scores);
+        bind(e, .{ dq, dw, rows_ref, score });
+        e.setValue(a, 4);
+        e.dispatchGroups(mtl.Size.of((max_n + 255) / 256, a.rows, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn dsaTopk(k: *const Kernels, e: mtl.ComputeEncoder, score: Ref, rows_ref: Ref, list: Ref, nkeys: Ref, a: DsaArgs) void {
+        e.setPipeline(k.dsa_topk);
+        bind(e, .{ score, rows_ref, list, nkeys });
+        e.setValue(a, 4);
+        e.dispatchGroups(mtl.Size.of(a.rows, 1, 1), mtl.Size.of(1024, 1, 1));
+    }
+
+    pub fn mlaAttendSparse(k: *const Kernels, e: mtl.ComputeEncoder, q: Ref, qlat: Ref, rows_ref: Ref, list: Ref, nkeys: Ref, partial: Ref, a: MlaArgs, topk: u32) void {
+        e.setPipeline(k.mla_attend_sparse);
+        bind(e, .{ q, qlat, rows_ref, list, nkeys, partial });
+        e.setValue(a, 6);
+        e.setValue(topk, 7);
+        const fit: u32 = @intCast(@min(32, k.mla_attend_sparse.maxThreads() / 32));
+        const groups = (a.heads + fit - 1) / fit;
+        const per = (a.heads + groups - 1) / groups;
+        e.dispatchGroups(mtl.Size.of(groups, mla_splits, a.rows), mtl.Size.of(32 * per, 1, 1));
+    }
+
+    pub fn mlaMergeSparse(k: *const Kernels, e: mtl.ComputeEncoder, partial: Ref, nkeys: Ref, olat: Ref, a: MlaArgs) void {
+        e.setPipeline(k.mla_merge_sparse);
+        bind(e, .{ partial, nkeys, olat });
+        e.setValue(a, 3);
+        e.dispatchGroups(mtl.Size.of(a.heads, a.rows, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn exlr8MoeJobs(k: *const Kernels, e: mtl.ComputeEncoder, slots: Ref, nslots: Ref, pairs: Ref, tids: Ref, tw: Ref, ex_desc: Ref, a: Exlr8JobsArgs, jobs: Ref, members: Ref, wts16: Ref, sv16: Ref, suh16: Ref, dispatch: Ref) void {
+        e.setPipeline(k.exlr8_moe_jobs);
+        e.setBuffer(slots.buf, slots.off, 0);
+        e.setBuffer(nslots.buf, nslots.off, 1);
+        e.setBuffer(pairs.buf, pairs.off, 2);
+        e.setBuffer(tids.buf, tids.off, 3);
+        e.setBuffer(tw.buf, tw.off, 4);
+        e.setBuffer(ex_desc.buf, ex_desc.off, 5);
+        e.setValue(a, 6);
+        e.setBuffer(jobs.buf, jobs.off, 7);
+        e.setBuffer(members.buf, members.off, 8);
+        e.setBuffer(wts16.buf, wts16.off, 9);
+        e.setBuffer(sv16.buf, sv16.off, 10);
+        e.setBuffer(suh16.buf, suh16.off, 11);
+        e.setBuffer(dispatch.buf, dispatch.off, 12);
+        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn situMul(k: *const Kernels, e: mtl.ComputeEncoder, gu: Ref, act: Ref, where: Ref, z: Ref, a: SituArgs) void {
+        e.setPipeline(k.situ_mul);
+        bind(e, .{ gu, act, where, z });
+        e.setValue(a, 4);
+        const cols = @max(a.N, if (a.check_where != 0) a.z_cols else a.N);
+        e.dispatchThreads(mtl.Size.of(cols, a.rows, 1), mtl.Size.of(256, 1, 1));
     }
 
     pub fn dequant(k: *const Kernels, e: mtl.ComputeEncoder, packed_ref: Ref, scales: Ref, out: Ref, N: u32, K: u32) void {

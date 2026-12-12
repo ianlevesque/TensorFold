@@ -151,3 +151,24 @@ test "Kimi raw completions retain generated XTML as text instead of interpreting
     const choice = whole.body.get("choices").?.array[0];
     try std.testing.expectEqualStrings(literal, choice.strField("text").?);
 }
+
+test "Kimi HTTP accepts XTML-rendered response_format json_schema with thinking enabled" {
+    const t = try helper.synthetic(std.testing.allocator);
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const reply_str = "Thinking...<|close|>think<|sep|><|open|>response<|sep|>{\"ok\":true}<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>";
+    var script: Script = .{ .ids = try t.text().encode(a, reply_str, true) };
+    const srv = try Server.init(a, std.testing.io, script.engine(), t.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = true, .use_drafts = false }, null);
+    defer srv.deinit();
+    const body = (try json.parse(a, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"json\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"r\",\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}}},\"max_tokens\":512}")).ok;
+    var conn = try http.Conn.init(a, -1, "fixture");
+    defer conn.deinit();
+    var whole: Receipt = .{ .a = a };
+    openai.run(srv, a, whole.out(), .{ .conn = &conn }, true, body);
+    try std.testing.expectEqual(@as(u16, 200), whole.code);
+    const msg = whole.body.get("choices").?.array[0].get("message").?;
+    try std.testing.expectEqualStrings("{\"ok\":true}", msg.strField("content").?);
+    try std.testing.expectEqualStrings("Thinking...", msg.strField("reasoning_content").?);
+}

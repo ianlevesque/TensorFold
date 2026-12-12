@@ -41,7 +41,9 @@ pub const Stage = struct {
         }
         if (s.head) |h| {
             layer.head(x, e, h, s.last);
-            x.k.greedy(e, sc.ref("logits"), sc.ref("tokens"), sc.rows, x.c.vocab);
+            const r0: u32 = if (x.only_last_logits and sc.rows > 1) sc.rows - 1 else 0;
+            const rn: u32 = sc.rows - r0;
+            x.k.greedy(e, sc.ref("logits").at(@as(usize, r0) * x.c.vocab * 2), sc.ref("tokens").at(@as(usize, r0) * 4), rn, x.c.vocab);
         }
     }
 };

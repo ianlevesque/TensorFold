@@ -1,17 +1,22 @@
-//! K3 on one Metal device through the existing lane host, with a resident-weight budget and exact prompt snapshots.
+//! Kimi K3 / K3.1 on one Metal device or a 2-Mac MCDMA Pair (`--speed-up`), supporting EXLR8 v4 + DSA top-2048 MLA.
 const std = @import("std");
 const mtl = @import("metal");
 const family = @import("kimi_k3");
 const api = @import("engine_api");
-const lanes = @import("tensorfold").lanes;
+const tf = @import("tensorfold");
+const lanes = tf.lanes;
+const Pair = tf.pair.Pair;
+const cache_fit = @import("cache_fit.zig");
 const Gpu = @import("kimi_gpu.zig").Gpu;
 const M = family.backend.Metal;
 const A = std.mem.Allocator;
 const GiB: u64 = 1 << 30;
+const max_supported_ctx: i64 = 262144;
 
 const Host = struct {
     a: A,
     gpu: ?Gpu = null,
+    pair: ?*Pair = null,
     shards: ?family.shards.Shards = null,
     graph: ?family.graph.Graph = null,
     metal: ?*M = null,
@@ -20,12 +25,22 @@ const Host = struct {
     clock: lanes.backend.WallClock = undefined,
     core: ?lanes.Engine = null,
     host: ?api.LaneHost = null,
+    follower: ?std.Thread = null,
+    limit: u64 = 0,
     started: bool = false,
 
     fn close(ptr: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(ptr));
         if (h.started) h.host.?.stop();
         if (h.cache) |*store| store.deinit();
+        if (h.follower) |th| {
+            if (h.pair) |p| p.stopFollowing();
+            th.join();
+        }
+        if (h.pair) |p| {
+            p.deinit();
+            h.a.destroy(p);
+        }
         if (h.core) |*core| core.deinit();
         if (h.config) |*config| config.deinit(h.a);
         if (h.metal) |m| m.deinit();
@@ -36,11 +51,18 @@ const Host = struct {
     }
     fn healthy(ptr: *anyopaque) bool {
         const h: *Host = @ptrCast(@alignCast(ptr));
+        if (h.pair) |p| if (!p.solo and p.failed.load(.acquire)) return false;
         return h.metal.?.healthy.load(.acquire);
+    }
+    fn readMemory(ptr: ?*anyopaque, reset_peak: bool) ?api.Memory {
+        const h: *Host = @ptrCast(@alignCast(ptr.?));
+        return cache_fit.hostMemory(h.limit, reset_peak);
     }
     fn snapBytes(ptr: *anyopaque, at: u32) u64 {
         const h: *Host = @ptrCast(@alignCast(ptr));
-        return family.snapshot.bound(&h.graph.?.c, at, family.backend.window);
+        const g = &h.graph.?;
+        const kh = g.plan.kdaHeads(&g.c);
+        return family.snapshot.boundWithHeads(&g.c, kh.hi - kh.lo, at, family.backend.window);
     }
     fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) !api.prompt_cache.Saved {
         const h: *Host = @ptrCast(@alignCast(ptr));
@@ -56,12 +78,16 @@ const Host = struct {
         const stream: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.KimiSnapshotOwner));
         const snap: *const family.snapshot.Snap = @ptrCast(@alignCast(saved));
         const m = h.metal.?;
-        const slot = m.find(stream) catch try m.acquire(stream);
-        try family.snapshot.restore(m, slot, snap, stream.prompt(), @intCast(stream.reuse.at));
+        if (m.find(stream)) |slot| {
+            try family.snapshot.restore(m, slot, snap, stream.prompt(), @intCast(stream.reuse.at));
+        } else |_| {
+            _ = try m.acquire(stream);
+        }
     }
     fn snapDrop(ptr: *anyopaque, saved: api.prompt_cache.Saved) void {
         const h: *Host = @ptrCast(@alignCast(ptr));
         const snap: *family.snapshot.Snap = @ptrCast(@alignCast(saved));
+        if (h.metal) |m| m.replicateSnapDrop(snap.peer_id);
         snap.deinit(h.a);
     }
     fn snapCharge(_: *anyopaque, saved: api.prompt_cache.Saved) u64 {
@@ -70,8 +96,19 @@ const Host = struct {
     }
 };
 
+fn followThread(h: *Host) void {
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    const p = h.pair.?;
+    defer p.follower_done.store(true, .release);
+    family.follow.follow(h.metal.?) catch |err| {
+        p.quarantine(err);
+        std.log.err("kimi_k3 rank 1: following rank 0 ended: {s}", .{@errorName(err)});
+    };
+}
+
 pub fn refusal(o: api.Open) ?[]const u8 {
-    if (o.tp != 1 or o.rank != 0) return "Kimi: this native adapter serves one Metal device, --tp 1 and --rank 0";
+    if (o.tp != 1 or o.rank != 0) return "Kimi: pass --speed-up <settings.json> for 2-Mac TP=2 rather than --tp/--rank";
     if (o.device) |id| if (id != 0) return "Kimi: this native adapter serves the default Metal device only";
     if (o.vision != null) return "Kimi: image input is not supported by this text adapter";
     if (o.kv8 or o.prompt_int8) return "Kimi: this adapter retains bf16 activations and the exact latent cache";
@@ -79,8 +116,8 @@ pub fn refusal(o: api.Open) ?[]const u8 {
     if (o.drafter != null or o.mtp_drafts != null or o.mtp_confidence != null) return "Kimi: external draft heads are not implemented; exact context-copy drafts remain available";
     if (o.slide or o.learn != null or o.learn_conversations or o.recall or o.record != null or o.spill != .off) return "Kimi: learned states and on-disk prompt states are not implemented";
     if (o.loops != null) return "Kimi: --loops is for a looped model, not this fixed-layer graph";
-    if (o.speed_up != null or o.policy.len != 0) return "Kimi: --speed-up and --policy are unsupported";
-    if (o.decode_share != null) return "Kimi: --decode-share is not qualified for this bring-up adapter";
+    if (o.policy.len != 0) return "Kimi: --policy is unsupported";
+    if (o.decode_share != null) return "Kimi: --decode-share is not qualified for this adapter";
     if (o.segments) |n| if (n != 1) return "Kimi: --segments must be 1; independent streams already share exact rounds";
     const count = requestedLanes(o);
     if (count == 0 or count > 8) return "Kimi: --parallel must be 1 through 8";
@@ -113,36 +150,72 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     defer a.free(bytes);
     const c = try family.config.parse(gpa, bytes);
     try family.graph.nativeShape(c);
-    const capacity: i64 = o.context orelse if (c.dsa != null) 2047 else 4096;
-    if (capacity < 1 or capacity > 65536 or (c.dsa != null and capacity > 2047)) {
-        problem.* = if (c.dsa != null) family.config.dsa_config.limit_message else "Kimi: --context must be 1 through 65536";
+    const is_exlr8 = family.exlr8_model.isExlr8Dir(io, gpa, o.dir);
+    const default_ctx: i64 = if (is_exlr8) 32768 else if (c.dsa != null) 2047 else 4096;
+    const capacity: i64 = o.context orelse default_ctx;
+    if (capacity < 1 or capacity > max_supported_ctx) {
+        problem.* = "Kimi: --context must be 1 through 262144";
         return error.KimiContextLimit;
     }
+    try c.checkEnd(0, @intCast(capacity));
+
     const streams = requestedLanes(o);
-    const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * GiB) else GiB;
-    const weight = try family.graph.weightBytes(gpa, c);
+    const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * GiB) else 8 * GiB;
+    const tp_guess: u32 = if (o.speed_up != null) 2 else 1;
+    const local_heads: u32 = (c.kda_heads + tp_guess - 1) / tp_guess;
     const ram = mtl.ResidencySet.totalRam() orelse return error.KimiUnknownMemoryBudget;
     const limit = ram / 100 * mtl.ResidencySet.share_percent;
-    // This conservative scratch allowance is checked against the actual allocations before the server starts.
-    const fixed = 4 * GiB + family.snapshot.bound(&c, @intCast(capacity), family.backend.window) * streams;
-    try budget(a, weight.source + weight.prepared + fixed + cache, limit, problem);
+    const fixed = 4 * GiB + family.snapshot.boundWithHeads(&c, local_heads, @intCast(capacity), family.backend.window) * streams;
+
+    if (is_exlr8) {
+        const ex_w = family.exlr8_model.exlr8WeightBytes(c, tp_guess);
+        try budget(a, ex_w.dense_prepared + ex_w.experts_mapped + fixed + cache, limit, problem);
+    } else {
+        const weight = try family.graph.weightBytes(gpa, c);
+        try budget(a, weight.source + weight.prepared + fixed + cache, limit, problem);
+    }
+
+    const t0 = mtl.clock.seconds();
     const h = try gpa.create(Host);
-    h.* = .{ .a = gpa };
+    h.* = .{ .a = gpa, .limit = limit };
     errdefer Host.close(h);
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     h.gpu = try Gpu.init();
     const gpu = &h.gpu.?;
-    h.shards = try family.shards.Shards.open(gpa, io, gpu.device, o.dir);
-    var physical: u64 = 0;
-    for (h.shards.?.files.items) |file| physical += (try std.Io.Dir.cwd().statFile(io, file.path, .{})).size;
     const working_limit = @min(limit, gpu.device.maxWorkingSet());
-    try budget(a, @max(weight.source, physical) + weight.prepared + fixed + cache, working_limit, problem);
-    h.graph = try family.graph.Graph.load(gpa, gpu.device, gpu.queue, &gpu.k, c, h.shards.?.source());
+    h.limit = working_limit;
+
+    // Pair exchange slot: max(256 * 7168 * 4, 32 * 81920 * 2) = ~8 MiB; 44 MiB handles full 256-row vocab gather too.
+    const slot_bytes: usize = @max(@as(usize, family.backend.gpu_rows) * c.hidden * 4, @as(usize, family.backend.gpu_rows) * ((c.vocab + 1) / 2) * 2);
+    if (o.speed_up) |sp_path| {
+        h.pair = try Pair.init(gpa, io, gpu.device, sp_path, slot_bytes);
+    }
+
+    const tp: u32 = if (h.pair) |p| p.ranks() else 1;
+    const rank: u32 = if (h.pair) |p| p.rank else 0;
+    const plan: family.parallel.Plan = .{ .tp = tp, .rank = rank, .ep = tp, .ep_rank = rank };
+
     var buffers: std.ArrayList(mtl.Buffer) = .empty;
     defer buffers.deinit(gpa);
-    try h.shards.?.buffers(&buffers, gpa);
-    h.metal = try M.init(gpa, &h.graph.?, gpu.device, gpu.queue, &gpu.k, streams, @intCast(capacity), buffers.items);
+
+    if (is_exlr8) {
+        const ex_w = family.exlr8_model.exlr8WeightBytes(c, tp);
+        const rank_cache: u64 = if (rank == 0) cache else 0;
+        try budget(a, ex_w.dense_prepared + ex_w.experts_mapped + fixed + rank_cache, working_limit, problem);
+        h.graph = try family.graph.Graph.loadExlr8(gpa, io, gpu.device, gpu.queue, &gpu.k, c, plan, o.dir, family.backend.gpu_rows);
+    } else {
+        if (tp != 1) return error.UnsupportedKimiShardsTp;
+        const weight = try family.graph.weightBytes(gpa, c);
+        h.shards = try family.shards.Shards.open(gpa, io, gpu.device, o.dir);
+        var physical: u64 = 0;
+        for (h.shards.?.files.items) |file| physical += (try std.Io.Dir.cwd().statFile(io, file.path, .{})).size;
+        try budget(a, @max(weight.source, physical) + weight.prepared + fixed + cache, working_limit, problem);
+        h.graph = try family.graph.Graph.load(gpa, gpu.device, gpu.queue, &gpu.k, c, h.shards.?.source());
+        try h.shards.?.buffers(&buffers, gpa);
+    }
+
+    h.metal = try M.initWithPair(gpa, &h.graph.?, gpu.device, gpu.queue, &gpu.k, h.pair, streams, @intCast(capacity), buffers.items);
     const m = h.metal.?;
     var actual: u64 = m.last.length();
     inline for (@typeInfo(family.round.Scratch).@"struct".field_names, @typeInfo(family.round.Scratch).@"struct".field_types) |f, T| {
@@ -152,14 +225,37 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     try m.state.buffers(&buffers, gpa);
     for (buffers.items) |b| actual += b.length();
     if (actual > fixed) return error.KimiScratchBound;
+
+    if (h.pair) |p| try p.ready();
+
     var facts = m.facts();
     facts.copy_drafts = o.drafts;
     h.config = try lanes.Config.init(gpa, facts, family.backend.window, family.backend.window - 1);
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.config.?, m.backend(), h.clock.clock());
-    h.host = nativeHost(gpa, io, &h.core.?, .{ .name = if (c.dsa != null) "kimi_k31" else "kimi_k3", .lanes = streams, .context_window = @intCast(capacity), .prefill_step = 256, .structures = false, .thinking_budget = false, .reasoning = true, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .policy = "Kimi resident Metal bring-up; synthetic qualification only, no real-checkpoint reference" });
-    h.host.?.health = .{ .ctx = h, .read = Host.healthy };
-    if (cache > 0) {
+    const rank0 = rank == 0;
+    h.host = nativeHost(gpa, io, &h.core.?, .{
+        .benchmark_ranks = tp,
+        .benchmark_group = if (h.pair) |p| p.benchmark_group else null,
+        .name = if (c.dsa != null) "kimi_k31" else "kimi_k3",
+        .lanes = streams,
+        .context_window = @intCast(capacity),
+        .prefill_step = 256,
+        .structures = false,
+        .thinking_budget = false,
+        .reasoning = true,
+        .prompt_cache = rank0 and cache > 0,
+        .warm_turns = rank0 and cache > 0,
+        .plain_only = !o.drafts,
+        .policy = if (is_exlr8) "Kimi K3.1 Pro EXLR8 v4 + DSA top-2048 MLA on Metal" else "Kimi resident Metal adapter",
+    });
+    if (h.pair) |p| {
+        h.host.?.health = if (p.solo) .{ .ctx = h, .read = Host.healthy } else p.healthSource(api.HealthSource);
+    } else {
+        h.host.?.health = .{ .ctx = h, .read = Host.healthy };
+    }
+    h.host.?.memory = .{ .ctx = h, .read = Host.readMemory };
+    if (rank0 and cache > 0) {
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } }, .{ .chunk = 256, .min_prompt = 0, .warm = .on, .repeat_min = 1 }, cache);
         if (o.keep) |n| h.cache.?.most = @intCast(n);
         h.host.?.cache = &h.cache.?;
@@ -167,6 +263,19 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     }
     try h.host.?.start();
     h.started = true;
+    if (h.pair) |p| if (!p.solo and p.rank == 1) {
+        h.follower = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, followThread, .{h});
+    };
+    const alloc_gb = @as(f64, @floatFromInt(gpu.device.allocated())) / 1e9;
+    std.log.info("Kimi ({s}) loaded in {d:.1} s, {d:.1} GB allocated on Metal, rank {d}/{d}, context {d} tokens, {d} streams", .{
+        if (is_exlr8) "EXLR8" else "BF16/MXFP4",
+        mtl.clock.seconds() - t0,
+        alloc_gb,
+        rank,
+        tp,
+        capacity,
+        streams,
+    });
     return .{ .engine = h.host.?.engine(), .close = Host.close, .ctx = h };
 }
 
@@ -181,6 +290,7 @@ fn nativeHost(a: A, io: std.Io, core: *lanes.Engine, info: api.Info) api.LaneHos
 
 fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
+        error.FollowsPeer => "this Mac is rank 1 of the pair: send requests to rank 0",
         error.KimiScratchBound => "Kimi: stream state and working buffers exceed this adapter's reserved memory budget; the checkpoint cannot be opened safely",
         error.K31ContextLimit => family.config.dsa_config.limit_message,
         error.KimiContextLimit => "Kimi: prompt plus reply, including the reused prefix, exceeds configured --context",

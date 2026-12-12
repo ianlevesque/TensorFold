@@ -182,5 +182,38 @@ pub fn main(init: std.process.Init) !void {
     const after_cancel = try tokens(a, init.io, m, &p0, null, null, null);
     defer a.free(after_cancel);
     try std.testing.expectEqualSlices(u32, plain, after_cancel);
+
+    // K3.1 sparse DSA check (topk = 8 with 25-token prompt + 8 generated tokens = 33 positions > topk, plus snapshot restore & draft verify)
+    {
+        var dsa_src: Synth = .{ .gpa = a, .device = gpu.device, .queue = gpu.queue, .k = &gpu.k };
+        defer dsa_src.deinit();
+        var c31 = c;
+        c31.dsa = .{ .heads = 32, .dim = 128, .topk = 8 };
+        var g31 = try k3.graph.Graph.load(a, gpu.device, gpu.queue, &gpu.k, c31, dsa_src.source());
+        defer g31.deinit();
+        dsa_src.sync();
+        const m31 = try M.init(a, &g31, gpu.device, gpu.queue, &gpu.k, 2, 128, dsa_src.bufs.items);
+        defer m31.deinit();
+        const long_p = [_]u32{ 2, 5, 9, 11, 3, 7, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89 };
+        const dsa_plain = try tokens(a, init.io, m31, &long_p, null, null, null);
+        defer a.free(dsa_plain);
+        var dsa_prop: Proposal = .{};
+        const dsa_drafted = try tokens(a, init.io, m31, &long_p, &dsa_prop, null, null);
+        defer a.free(dsa_drafted);
+        try std.testing.expectEqualSlices(u32, dsa_plain, dsa_drafted);
+        const b31 = m31.backend();
+        var pref31 = try lanes.Stream.init(a, .{ .id = "dsa_pref", .prompt = long_p[0..19], .max_new = 0, .drafts = false });
+        defer pref31.deinit(a);
+        try b31.vtable.prefill(b31.ptr, &pref31);
+        const slot31 = try m31.find(&pref31);
+        const snap31 = try k3.snapshot.save(m31, slot31, pref31.prompt());
+        defer snap31.deinit(a);
+        b31.vtable.release(b31.ptr, &pref31);
+        const dsa_resumed = try tokens(a, init.io, m31, &long_p, null, snap31, null);
+        defer a.free(dsa_resumed);
+        try std.testing.expectEqualSlices(u32, dsa_plain, dsa_resumed);
+        std.debug.print("KIMI_K31_DSA_SPARSE PASS: topk=8 over 33 tokens: drafted=plain and snapshot resumed=fresh ({any})\n", .{dsa_plain});
+    }
+
     std.debug.print("KIMI_NATIVE_SYNTHETIC PASS: four layers, KDA/MLA and MXFP4 MoE; greedy and keyed sampled drafted=plain, concurrent=solo; five cuts and partial-verify replay resumed=fresh; cancelled prefill leaves fresh output exact; widest verify {d}\n", .{proposal.widest});
 }

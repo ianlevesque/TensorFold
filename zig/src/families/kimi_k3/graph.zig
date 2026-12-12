@@ -1,20 +1,26 @@
-//! A resident K3 graph owns prepared projections and expert tables; checkpoint storage stays with its source.
+//! A resident K3 / K3.1 graph owns prepared projections and expert tables (MXFP4 or EXLR8 v4); supports TP=1 and TP=2.
 const std = @import("std");
 const mtl = @import("metal");
 const Config = @import("config.zig").Config;
 const weights = @import("weights.zig");
 const store = @import("store.zig");
 const prepare = @import("prepare.zig");
+const parallel = @import("parallel.zig");
+const exlr8_model = @import("exlr8_model.zig");
 const Kernels = @import("kernels.zig").Kernels;
 pub const k31_fixture = @embedFile("fixtures/k31-config.json");
 
 pub const Graph = struct {
     a: std.mem.Allocator,
+    io: ?std.Io = null,
     c: Config,
+    plan: parallel.Plan = .{},
     layers: []weights.Layer,
     ready: usize = 0,
     head: weights.Head = undefined,
     prepared: prepare.Owned,
+    exlr8_layers: std.ArrayList(exlr8_model.Exlr8MoeLayer) = .empty,
+    exlr8_rt: ?exlr8_model.Exlr8Runtime = null,
 
     pub fn load(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, k: *const Kernels, c: Config, src: store.Source) !Graph {
         try nativeShape(c);
@@ -30,19 +36,58 @@ pub const Graph = struct {
         return g;
     }
 
+    pub fn loadExlr8(
+        a: std.mem.Allocator,
+        io: std.Io,
+        device: mtl.Device,
+        queue: mtl.Queue,
+        k: *const Kernels,
+        c: Config,
+        plan: parallel.Plan,
+        dir: []const u8,
+        rows_max: u32,
+    ) !Graph {
+        try nativeShape(c);
+        var g: Graph = .{
+            .a = a,
+            .io = io,
+            .c = c,
+            .plan = plan,
+            .layers = try a.alloc(weights.Layer, c.layers),
+            .prepared = .{ .gpa = a },
+        };
+        errdefer g.deinit();
+        if (c.layers > c.dense_layers) {
+            g.exlr8_rt = try exlr8_model.Exlr8Runtime.init(device, &c, rows_max);
+        }
+        try exlr8_model.loadHeadAndLayers(a, io, device, queue, k, &c, plan, dir, g.layers, &g.ready, &g.head, &g.prepared, &g.exlr8_layers);
+        return g;
+    }
+
     pub fn buffers(g: *const Graph, out: *std.ArrayList(mtl.Buffer), a: std.mem.Allocator) !void {
         try out.appendSlice(a, g.prepared.bufs.items);
-        for (g.layers[0..g.ready]) |layer| if (layer.mlp == .moe) try out.append(a, layer.mlp.moe.table);
+        for (g.layers[0..g.ready]) |layer| {
+            if (layer.mlp == .moe and layer.mlp.moe.exlr8_layer == null) try out.append(a, layer.mlp.moe.table);
+        }
+        for (g.exlr8_layers.items) |*lx| try lx.buffers(out, a);
+        if (g.exlr8_rt) |*rt| try rt.buffers(out, a);
     }
 
     pub fn deinit(g: *Graph) void {
+        if (g.exlr8_rt) |*rt| rt.deinit();
+        if (g.io) |io| {
+            for (g.exlr8_layers.items) |*lx| lx.deinit(io);
+        }
+        g.exlr8_layers.deinit(g.a);
         g.prepared.deinit();
-        for (g.layers[0..g.ready]) |layer| if (layer.mlp == .moe) layer.mlp.moe.table.deinit();
+        for (g.layers[0..g.ready]) |layer| {
+            if (layer.mlp == .moe and layer.mlp.moe.exlr8_layer == null) layer.mlp.moe.table.deinit();
+        }
         g.a.free(g.layers);
     }
 };
 
-/// Cut-down tests may reduce layers, vocabulary and expert count, while retaining the served kernel geometry.
+/// Cut-down tests may reduce layers, vocabulary, expert count, and DSA topk, while retaining the served kernel geometry.
 pub fn nativeShape(c: Config) !void {
     var supported: Config = .{};
     supported.layers = c.layers;
@@ -50,6 +95,9 @@ pub fn nativeShape(c: Config) !void {
     supported.experts = c.experts;
     supported.full_attn = c.full_attn;
     supported.dsa = c.dsa;
+    if (c.dsa) |d| {
+        if (d.heads != 32 or d.dim != 128 or d.topk == 0 or d.topk > 2048) return error.UnsupportedKimiNativeGeometry;
+    }
     if (!std.meta.eql(c, supported) or c.layers == 0 or c.layers > 93 or c.vocab < 256 or
         c.vocab > 163840 or c.vocab % 32 != 0 or c.experts < 16 or c.experts > 896 or c.experts % 8 != 0)
         return error.UnsupportedKimiNativeGeometry;

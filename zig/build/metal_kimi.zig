@@ -15,5 +15,6 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         }) } },
     });
     kimi.addImport("lanes", lanes);
+    kimi.addImport("core", engine);
     return kimi;
 }

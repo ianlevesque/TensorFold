@@ -100,6 +100,8 @@ pub const Pair = struct {
     add_rms: mtl.Pipeline,
     argmax_pipe: mtl.Pipeline,
     pick_pipe: mtl.Pipeline,
+    sum_bf16: mtl.Pipeline,
+    gather_bf16: mtl.Pipeline,
     /// Exchanges encoded so far: the same count on both Macs.
     x: u64 = 0,
     bytes: []u32,
@@ -140,6 +142,8 @@ pub const Pair = struct {
             .add_rms = try mtl.Pipeline.init(device, lib_m, "pair_add_rms", false),
             .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_argmax", false),
             .pick_pipe = try mtl.Pipeline.init(device, lib_m, "pair_pick", false),
+            .sum_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_sum_bf16", false),
+            .gather_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_gather_bf16", false),
             .bytes = try gpa.alloc(u32, JOBS),
         };
         // both Macs up before the first exchange: a word each way
@@ -168,6 +172,8 @@ pub const Pair = struct {
             .add_rms = try mtl.Pipeline.init(device, lib_m, "pair_solo_add_rms", false),
             .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_solo_argmax", false),
             .pick_pipe = undefined,
+            .sum_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_solo_sum_bf16", false),
+            .gather_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_solo_gather_bf16", false),
             .bytes = try gpa.alloc(u32, JOBS),
         };
         return p;
@@ -269,6 +275,50 @@ pub const Pair = struct {
         e.setBuffer(p.wbuf, p.l.recv(x), 4);
         e.setBuffer(picks.buf, picks.off, 5);
         e.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
+    }
+
+
+    /// After `part()` was written with `rows x width` fp32 partials: exchange and write `bf16(rank0 + rank1)` to `out`.
+    pub fn sumBf16(p: *Pair, e: mtl.ComputeEncoder, out: Ref, rows: u32, width: u32, stride: u32) void {
+        const x = p.queue(@as(usize, rows) * width * 4);
+        if (p.solo) {
+            e.setPipeline(p.sum_bf16);
+            e.setValue(PairRows{ .width = width, .stride = stride, .rank = p.rank, .x = x, .eps = 0 }, 0);
+            e.setBuffer(p.wbuf, p.l.send(x), 1);
+            e.setBuffer(out.buf, out.off, 2);
+            e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+            return;
+        }
+        e.setPipeline(p.sum_bf16);
+        e.setBuffer(p.wbuf, p.l.sync(), 0);
+        e.setBuffer(p.wbuf, p.l.flags() + FLAG, 1);
+        e.setValue(PairRows{ .width = width, .stride = stride, .rank = p.rank, .x = x, .eps = 0 }, 2);
+        e.setBuffer(p.wbuf, p.l.send(x), 3);
+        e.setBuffer(p.wbuf, p.l.recv(x), 4);
+        e.setBuffer(out.buf, out.off, 5);
+        e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+    }
+
+    /// After `part()` was written with `rows x half_width` bf16 values (`half_width` even): gather [rank0, rank1] into `out`.
+    pub fn gatherBf16(p: *Pair, e: mtl.ComputeEncoder, out: Ref, rows: u32, half_width: u32, out_stride: u32) void {
+        std.debug.assert(half_width % 2 == 0 and out_stride % 2 == 0);
+        const x = p.queue(@as(usize, rows) * half_width * 2);
+        if (p.solo) {
+            e.setPipeline(p.gather_bf16);
+            e.setValue(PairRows{ .width = half_width, .stride = out_stride, .rank = p.rank, .x = x, .eps = 0 }, 0);
+            e.setBuffer(p.wbuf, p.l.send(x), 1);
+            e.setBuffer(out.buf, out.off, 2);
+            e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+            return;
+        }
+        e.setPipeline(p.gather_bf16);
+        e.setBuffer(p.wbuf, p.l.sync(), 0);
+        e.setBuffer(p.wbuf, p.l.flags() + FLAG, 1);
+        e.setValue(PairRows{ .width = half_width, .stride = out_stride, .rank = p.rank, .x = x, .eps = 0 }, 2);
+        e.setBuffer(p.wbuf, p.l.send(x), 3);
+        e.setBuffer(p.wbuf, p.l.recv(x), 4);
+        e.setBuffer(out.buf, out.off, 5);
+        e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
     }
 
     /// Rank 0: command `kind` (never 0, which ends rank 1's loop) and its words, once rank 1 took the one before.
@@ -401,7 +451,7 @@ test "the window's regions do not overlap and its words sit on their pages" {
 
 /// A Pair over a plain window: its wait paths only, with no link, device or sending thread.
 fn bare(win: []u8, silent_ms: u64) Pair {
-    return .{ .rank = 1, .peer = 0, .l = .{ .slot = PAGE }, .ep = undefined, .rd = undefined, .win = win, .wbuf = undefined, .add_rms = undefined, .argmax_pipe = undefined, .pick_pipe = undefined, .bytes = undefined, .silent_ms = silent_ms };
+    return .{ .rank = 1, .peer = 0, .l = .{ .slot = PAGE }, .ep = undefined, .rd = undefined, .win = win, .wbuf = undefined, .add_rms = undefined, .argmax_pipe = undefined, .pick_pipe = undefined, .sum_bf16 = undefined, .gather_bf16 = undefined, .bytes = undefined, .silent_ms = silent_ms };
 }
 
 test "pair failure: a solo pair is a one-Mac world: rank 0, no give-ups, ready without a peer, no link calls reach the window" {

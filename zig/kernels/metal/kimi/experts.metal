@@ -219,3 +219,96 @@ K3_XP(up, 1)
 K3_XP(up, 4)
 K3_XP(down, 1)
 K3_XP(down, 4)
+
+// EXLR8 routed k1p5 job builder + Kimi SiTU(4.0, 25.0) activation for routed and shared EXLR8 experts.
+constant constexpr uint K3_EXLR8_MAXH = 24, K3_EXLR8_MAXR = 16;
+
+struct K3Exlr8Job {
+  uint k, blocks, base, in_scale;
+  uint out_scale, out_sign, out_block, x_col;
+  uint y_col, raw, members, count;
+};
+
+struct K3Exlr8ExpertDesc {
+  uint gate_k[K3_EXLR8_MAXH], gate_base[K3_EXLR8_MAXH], gate_chan[K3_EXLR8_MAXH], gate_block[K3_EXLR8_MAXH];
+  uint up_k[K3_EXLR8_MAXH], up_base[K3_EXLR8_MAXH], up_chan[K3_EXLR8_MAXH], up_block[K3_EXLR8_MAXH];
+  uint down_k, down_base, down_suh, down_block;
+};
+
+struct K3Exlr8JobsArgs {
+  uint rows, halves, latent_blocks, topk;
+  uint first_e, last_e, gu_cap;
+  float routed_scale;
+};
+
+kernel void k3_exlr8_moe_jobs(device const uint* slots [[buffer(0)]], device const uint* nslots [[buffer(1)]],
+                              device const uint* pairs [[buffer(2)]], device const uint* tids [[buffer(3)]],
+                              device const float* tw [[buffer(4)]], device const K3Exlr8ExpertDesc* ex [[buffer(5)]],
+                              constant K3Exlr8JobsArgs& a [[buffer(6)]], device K3Exlr8Job* jobs [[buffer(7)]],
+                              device uint* members [[buffer(8)]], device float* wts16 [[buffer(9)]],
+                              device uint* sv16 [[buffer(10)]], device uint* suh16 [[buffer(11)]],
+                              device uint* dispatch [[buffer(12)]], uint t [[thread_index_in_threadgroup]]) {
+  const uint n = nslots[0], loc = 128 * a.halves;
+  for (uint p = t; p < a.rows * a.topk; p += 256) {
+    const uint e = tids[p];
+    if (e >= a.first_e && e < a.last_e) {
+      const uint le = e - a.first_e;
+      wts16[p] = tw[p] * a.routed_scale;
+      sv16[p] = ex[le].down_block;
+      suh16[p] = ex[le].down_suh;
+    } else {
+      wts16[p] = 0.0f;
+      sv16[p] = 0u;
+      suh16[p] = 0u;
+    }
+  }
+  for (uint i = t; i < n; i += 256) {
+    const uint e = slots[3 * i], first = slots[3 * i + 1], cnt = slots[3 * i + 2];
+    device const K3Exlr8ExpertDesc& d = ex[e - a.first_e];
+    const uint gm = i * 2 * K3_EXLR8_MAXR, dm = gm + K3_EXLR8_MAXR;
+    for (uint j = 0; j < cnt; ++j) {
+      const uint p = pairs[first + j];
+      const uint r = p / a.topk;
+      members[gm + j] = (r << 16) | p;
+      members[dm + j] = (p << 16) | p;
+    }
+    for (uint h = 0; h < a.halves; ++h) {
+      const uint c = 128 * h;
+      jobs[i * 2 * a.halves + 2 * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, cnt};
+      jobs[i * 2 * a.halves + 2 * h + 1] = K3Exlr8Job{d.up_k[h], a.latent_blocks, d.up_base[h], d.up_block[h], d.up_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, loc + c, 0, gm, cnt};
+    }
+    for (uint ob = 0; ob < a.latent_blocks; ++ob) {
+      jobs[a.gu_cap + i * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128 * ob, 1, dm, cnt};
+    }
+  }
+  if (t == 0) {
+    dispatch[0] = n * 2 * a.halves, dispatch[1] = 1, dispatch[2] = 1;
+    dispatch[4] = n * a.latent_blocks, dispatch[5] = 1, dispatch[6] = 1;
+  }
+}
+
+struct SituArgs {
+  uint rows, N, check_where, z_cols;
+  float beta, lin;
+};
+
+// Kimi's SiTU(beta=4.0, lin=25.0) on bf16 gate|up [rows, 2*N] -> bf16 act [rows, N]; zeros z [rows, z_cols] when where[r]==NOWHERE.
+kernel void k3_situ_mul(device const bfloat* gu [[buffer(0)]], device bfloat* act [[buffer(1)]],
+                        device const uint* where [[buffer(2)]], device float* z [[buffer(3)]],
+                        constant SituArgs& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const uint col = gid.x, r = gid.y;
+  if (r >= a.rows) return;
+  const bool inactive = a.check_where != 0 && where[r] == NOWHERE;
+  if (col < a.N) {
+    if (inactive) {
+      act[ulong(r) * a.N + col] = bfloat(0.0f);
+    } else {
+      const float g = float(gu[ulong(r) * (2 * a.N) + col]);
+      const float u = float(gu[ulong(r) * (2 * a.N) + a.N + col]);
+      act[ulong(r) * a.N + col] = bfloat(k3_situ(g, u, a.beta, a.lin));
+    }
+  }
+  if (inactive && col < a.z_cols) {
+    z[ulong(r) * a.z_cols + col] = 0.0f;
+  }
+}

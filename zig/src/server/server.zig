@@ -341,6 +341,8 @@ pub const Server = struct {
     /// A required or named tool_choice with no token grammar: refused before any prompt work (chat.prepare).
     pub fn admitToolChoice(srv: *Server, cx: *Cx, f: Value, has_tools: bool) errors.Refused!void {
         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
+        const named = if (f.get("tool_call_single")) |x| x.truthy() else false;
+        if (srv.text.vtable.format == .kimi and !named) return;
         if (has_tools and required and !srv.info.capability(.structures)) return cx.fail(.request, "backend '{s}' cannot enforce tool_choice \"required\" or a named function: it has no token grammar support; send \"auto\" or \"none\"", .{srv.backendName()});
     }
 
@@ -353,12 +355,17 @@ pub const Server = struct {
         const all = has_tools and !required and (tool_grammar.autoAllEnv() catch return cx.fail(.server, "invalid TF_DSV41_TOOL_GRAMMAR: expected 0 or 1", .{}));
         if (has_tools and required) {
             try srv.admitToolChoice(cx, f, has_tools);
-            request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
+            if (!(srv.text.vtable.format == .kimi and !one_call and !srv.info.capability(.structures)))
+                request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
         } else if (has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
             // auto with a strict tool (any, TENSORFOLD_TOOL_GRAMMAR=1): text or calls; no grammar library, no grammar
             request.structure = try tool_grammar.optionalStructure(srv, cx, tools, all, !one_call, thinking);
         }
         if (try grammar.spec(cx, f)) |s| {
+            if (srv.text.vtable.format == .kimi and !srv.info.capability(.structures) and std.mem.eql(u8, s.field, "response_format") and (s.kind == .json or s.kind == .json_schema)) {
+                // Native Kimi XTML already validated and rendered response_format into prompt_ids (kimi_prompt.zig).
+                return;
+            }
             if (!srv.info.capability(.structures)) return cx.refuse("structured output (response_format and the guided_* fields) is not supported by this engine yet");
             if (s.text.len > grammar.max_text) return cx.fail(.request, "{s}: the grammar is {d} bytes, more than the {d} KiB a grammar may be", .{ s.field, s.text.len, grammar.max_text / 1024 });
             const st = try srv.compiledStructure(cx, s.kind, s.text, s.field, thinking);
