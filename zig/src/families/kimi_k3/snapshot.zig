@@ -63,11 +63,17 @@ fn parts(a: A, m: anytype, slot: u32, position: State.Stream) ![]Part {
             }
         }
     }
+    if (@hasField(@TypeOf(m.*), "dspark")) {
+        if (m.dspark) |ds| try ds.appendSnapshotParts(a, &out, slot, position.pos);
+    }
     return out.toOwnedSlice(a);
 }
 
 /// Forward completion is synchronous; CPU copies read only shared buffers after their command has completed.
 pub fn save(m: anytype, slot: u32, tokens: []const u32) !*Snap {
+    if (@hasDecl(@TypeOf(m.*), "flushPendingTaps")) {
+        try m.flushPendingTaps(slot);
+    }
     const a = m.a;
     const position = m.state.streams[slot];
     if (!m.healthy.load(.acquire) or tokens.len != position.pos) return error.KimiSnapshotPosition;
@@ -117,6 +123,9 @@ pub fn restore(m: anytype, slot: u32, s: *const Snap, prompt: []const u32, at: u
     }
     @memcpy(m.logits(slot), s.logits);
     m.state.streams[slot] = s.position;
+    if (@hasField(@TypeOf(m.*), "dspark")) {
+        if (m.dspark) |ds| ds.restoreSlotPos(slot, s.position.pos);
+    }
 }
 
 pub fn savePeer(m: anytype, slot: u32, at: u32) !*Snap {

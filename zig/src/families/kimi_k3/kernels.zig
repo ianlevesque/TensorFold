@@ -58,6 +58,21 @@ pub const Exlr8PromptJobsArgs = extern struct {
     routed_scale: f32,
 };
 pub const SituArgs = extern struct { rows: u32, N: u32, check_where: u32, z_cols: u32, beta: f32, lin: f32 };
+pub const SituRotateArgs = extern struct {
+    rows: u32,
+    halves: u32,
+    check_where: u32,
+    z_blocks: u32,
+    fixed_scale: u32 = 0xFFFFFFFF,
+    per_row_scale: u32 = 0,
+    beta: f32,
+    lin: f32,
+};
+pub const DSparkPackArgs = extern struct { rows: u32, rows_max: u32, hidden: u32, taps: u32, src_row0: u32, use_map: u32 };
+pub const DSparkKvArgs = extern struct { rows: u32, kv_heads: u32, start_pos: u32, ring: u32, eps: f32, theta: f32 };
+pub const DSparkPrepArgs = extern struct { rows: u32, q_heads: u32, kv_heads: u32, start_pos: u32, eps: f32, theta: f32 };
+pub const DSparkAttendArgs = extern struct { rows: u32, q_heads: u32, kv_heads: u32, start_pos: u32, ctx_avail: u32, ring: u32, window: u32, scale: f32 };
+pub const DSparkMarkovArgs = extern struct { vocab: u32, rank: u32, step: u32, groups: u32 };
 
 pub const res_delta: u32 = 1;
 pub const res_prefix: u32 = 2;
@@ -121,6 +136,14 @@ pub const Kernels = struct {
     exlr8_moe_jobs: mtl.Pipeline,
     exlr8_moe_jobs_prompt: mtl.Pipeline,
     situ_mul: mtl.Pipeline,
+    situ_rotate: mtl.Pipeline,
+    dspark_pack_taps: mtl.Pipeline,
+    dspark_store_kv: mtl.Pipeline,
+    dspark_prep_qk: mtl.Pipeline,
+    dspark_swa_attend: mtl.Pipeline,
+    dspark_swiglu: mtl.Pipeline,
+    dspark_markov_step: mtl.Pipeline,
+    dspark_markov_pick: mtl.Pipeline,
 
     pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
         var k: Kernels = undefined;
@@ -452,11 +475,69 @@ pub const Kernels = struct {
         e.dispatchThreads(mtl.Size.of(cols, a.rows, 1), mtl.Size.of(256, 1, 1));
     }
 
+    pub fn situRotate(k: *const Kernels, e: mtl.ComputeEncoder, gu: Ref, halves: Ref, suh: Ref, where: Ref, rot_act: Ref, z: Ref, a: SituRotateArgs) void {
+        e.setPipeline(k.situ_rotate);
+        bind(e, .{ gu, halves, suh, where, rot_act, z });
+        e.setValue(a, 6);
+        const blocks = @max(a.halves, if (a.check_where != 0) a.z_blocks else a.halves);
+        e.dispatchGroups(mtl.Size.of((blocks + 7) / 8, a.rows, 1), mtl.Size.of(256, 1, 1));
+    }
+
     pub fn dequant(k: *const Kernels, e: mtl.ComputeEncoder, packed_ref: Ref, scales: Ref, out: Ref, N: u32, K: u32) void {
         e.setPipeline(k.fp4_dequant);
         bind(e, .{ packed_ref, scales, out });
         e.setValue(K, 3);
         e.dispatchThreads(mtl.Size.of(K / 2, N, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn dsparkPackTaps(k: *const Kernels, e: mtl.ComputeEncoder, planes: Ref, row_map: Ref, out: Ref, a: DSparkPackArgs) void {
+        e.setPipeline(k.dspark_pack_taps);
+        bind(e, .{ planes, row_map, out });
+        e.setValue(a, 3);
+        e.dispatchThreads(mtl.Size.of(a.taps * (a.hidden / 4), a.rows, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn dsparkStoreKv(k: *const Kernels, e: mtl.ComputeEncoder, k_raw: Ref, v_raw: Ref, k_norm: Ref, k_ring: Ref, v_ring: Ref, a: DSparkKvArgs) void {
+        e.setPipeline(k.dspark_store_kv);
+        bind(e, .{ k_raw, v_raw, k_norm, k_ring, v_ring });
+        e.setValue(a, 5);
+        e.dispatchGroups(mtl.Size.of(a.kv_heads, a.rows, 1), mtl.Size.of(32, 1, 1));
+    }
+
+    pub fn dsparkPrepQk(k: *const Kernels, e: mtl.ComputeEncoder, q_raw: Ref, kq_raw: Ref, q_norm: Ref, k_norm: Ref, q_rot: Ref, kq_rot: Ref, a: DSparkPrepArgs) void {
+        e.setPipeline(k.dspark_prep_qk);
+        bind(e, .{ q_raw, kq_raw, q_norm, k_norm, q_rot, kq_rot });
+        e.setValue(a, 6);
+        e.dispatchGroups(mtl.Size.of(a.q_heads + a.kv_heads, a.rows, 1), mtl.Size.of(32, 1, 1));
+    }
+
+    pub fn dsparkSwaAttend(k: *const Kernels, e: mtl.ComputeEncoder, q_rot: Ref, k_ring: Ref, v_ring: Ref, kq_rot: Ref, vq_raw: Ref, out: Ref, a: DSparkAttendArgs) void {
+        e.setPipeline(k.dspark_swa_attend);
+        bind(e, .{ q_rot, k_ring, v_ring, kq_rot, vq_raw, out });
+        e.setValue(a, 6);
+        e.dispatchGroups(mtl.Size.of(a.q_heads, a.rows, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn dsparkSwiglu(k: *const Kernels, e: mtl.ComputeEncoder, gate: Ref, up: Ref, out: Ref, count: u32) void {
+        e.setPipeline(k.dspark_swiglu);
+        bind(e, .{ gate, up, out });
+        const count4: u32 = count / 4;
+        e.setValue(count4, 3);
+        e.dispatchThreads(mtl.Size.of(count4, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn dsparkMarkovStep(k: *const Kernels, e: mtl.ComputeEncoder, base_logits: Ref, w1: Ref, w2: Ref, seq: Ref, group_best: Ref, group_id: Ref, a: DSparkMarkovArgs) void {
+        e.setPipeline(k.dspark_markov_step);
+        bind(e, .{ base_logits, w1, w2, seq, group_best, group_id });
+        e.setValue(a, 6);
+        e.dispatchGroups(mtl.Size.of(a.groups, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn dsparkMarkovPick(k: *const Kernels, e: mtl.ComputeEncoder, group_best: Ref, group_id: Ref, seq: Ref, a: DSparkMarkovArgs) void {
+        e.setPipeline(k.dspark_markov_pick);
+        bind(e, .{ group_best, group_id, seq });
+        e.setValue(a, 3);
+        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(1024, 1, 1));
     }
 };
 

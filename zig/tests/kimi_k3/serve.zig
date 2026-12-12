@@ -237,11 +237,14 @@ pub fn main(init: std.process.Init) !void {
         var enc = cb.compute(.serial);
         for (0..299) |step_i| {
             const p_ref = lp.part();
-            if (step_i == 0) {
-                const dst = @as([*]f32, @ptrCast(@alignCast(p_ref.buf.contents() + p_ref.off)))[0 .. 4 * 256];
-                for (dst, 0..) |*v, idx_v| v.* = 1.0 + @as(f32, @floatFromInt(idx_v % 32)) * 0.25;
+            if (step_i <= 1) {
+                const dst = @as([*]u16, @ptrCast(@alignCast(p_ref.buf.contents() + p_ref.off)))[0 .. 4 * 256];
+                for (dst, 0..) |*v, idx_v| {
+                    const val = 1.0 + @as(f32, @floatFromInt(idx_v % 32)) * 0.25;
+                    v.* = @truncate(@as(u32, @bitCast(val)) >> 16);
+                }
             }
-            lp.sumBf16(&enc, .{ .buf = out_sum, .off = 0 }, 4, 256, 256);
+            lp.sumBf16Wire(&enc, .{ .buf = out_sum, .off = 0 }, 4, 256, 256);
         }
         {
             const g_ref = lp.part();
@@ -250,8 +253,10 @@ pub fn main(init: std.process.Init) !void {
             lp.gatherBf16(&enc, .{ .buf = out_gath, .off = 0 }, 4, 256, 512);
         }
         enc.end();
+        const t_seams0 = mtl.clock.seconds();
         cb.commit();
         cb.wait();
+        const seams_ms = (mtl.clock.seconds() - t_seams0) * 1000.0;
         if (cb.failure() != null or lp.gaveUp() != 0) return error.PairEventSeamFailed;
         const sum_u16 = out_sum.slice(u16, 4 * 256);
         const first_f32: f32 = @bitCast(@as(u32, sum_u16[0]) << 16);
@@ -260,21 +265,21 @@ pub fn main(init: std.process.Init) !void {
         try std.testing.expectEqual(@as(u16, 0x3C00), g_u16[0]);
         try std.testing.expectEqual(@as(u16, 0x3C00), g_u16[256]);
 
-        // Verify sumBf16Two across both ping-pong slot parities (x=301 odd, x=302 even) in one command buffer.
+        // Verify sumBf16WireTwo across both ping-pong slot parities (x=301 odd, x=302 even) in one command buffer.
         const cb_two = gpu.queue.commandBuffer();
         var enc_two = cb_two.compute(.serial);
         {
             const p_odd = lp.part();
-            const dst_odd = @as([*]f32, @ptrCast(@alignCast(p_odd.buf.contents() + p_odd.off)))[0 .. 4 * 256];
-            for (dst_odd[0 .. 4 * 128]) |*v| v.* = 1.25;
-            for (dst_odd[4 * 128 .. 4 * 256]) |*v| v.* = 2.75;
-            lp.sumBf16Two(&enc_two, .{ .buf = out_two_a, .off = 0 }, 128, 128, .{ .buf = out_two_b, .off = 0 }, 128, 128, 4);
+            const dst_odd = @as([*]u16, @ptrCast(@alignCast(p_odd.buf.contents() + p_odd.off)))[0 .. 4 * 256];
+            for (dst_odd[0 .. 4 * 128]) |*v| v.* = @truncate(@as(u32, @bitCast(@as(f32, 1.25))) >> 16);
+            for (dst_odd[4 * 128 .. 4 * 256]) |*v| v.* = @truncate(@as(u32, @bitCast(@as(f32, 2.75))) >> 16);
+            lp.sumBf16WireTwo(&enc_two, .{ .buf = out_two_a, .off = 0 }, 128, 128, .{ .buf = out_two_b, .off = 0 }, 128, 128, 4);
 
             const p_even = lp.part();
-            const dst_even = @as([*]f32, @ptrCast(@alignCast(p_even.buf.contents() + p_even.off)))[0 .. 4 * 256];
-            for (dst_even[0 .. 4 * 128]) |*v| v.* = 1.5;
-            for (dst_even[4 * 128 .. 4 * 256]) |*v| v.* = 3.25;
-            lp.sumBf16Two(&enc_two, .{ .buf = out_two_a, .off = 4 * 128 * 2 }, 128, 128, .{ .buf = out_two_b, .off = 4 * 128 * 2 }, 128, 128, 4);
+            const dst_even = @as([*]u16, @ptrCast(@alignCast(p_even.buf.contents() + p_even.off)))[0 .. 4 * 256];
+            for (dst_even[0 .. 4 * 128]) |*v| v.* = @truncate(@as(u32, @bitCast(@as(f32, 1.5))) >> 16);
+            for (dst_even[4 * 128 .. 4 * 256]) |*v| v.* = @truncate(@as(u32, @bitCast(@as(f32, 3.25))) >> 16);
+            lp.sumBf16WireTwo(&enc_two, .{ .buf = out_two_a, .off = 4 * 128 * 2 }, 128, 128, .{ .buf = out_two_b, .off = 4 * 128 * 2 }, 128, 128, 4);
         }
         enc_two.end();
         cb_two.commit();
@@ -288,7 +293,200 @@ pub fn main(init: std.process.Init) !void {
         try std.testing.expectApproxEqAbs(@as(f32, 5.5), two_odd_b, 1e-3);
         try std.testing.expectApproxEqAbs(@as(f32, 3.0), two_a_f32, 1e-3);
         try std.testing.expectApproxEqAbs(@as(f32, 6.5), two_b_f32, 1e-3);
-        std.debug.print("PAIR_300_EVENT_SEAMS PASS: 300+2 SharedEvent+Fence seams exact (sum={d:.2}, two={d:.2}/{d:.2})\n", .{ first_f32, two_a_f32, two_b_f32 });
+        std.debug.print("PAIR_300_FAST_SEAMS PASS: 300+2 in-encoder BF16-wire seams exact in {d:.2} ms (sum={d:.2}, two={d:.2}/{d:.2})\n", .{ seams_ms, first_f32, two_a_f32, two_b_f32 });
+    }
+
+    // Verify EXLR8 4 MiB pmcgx_lut initialization and fused k3_situ_rotate bit-exactness vs situ_mul + tf_exlr8_rotate
+    {
+        var op_pipes = try k3.exlr8_projection.Pipelines.load(gpu.device);
+        defer op_pipes.deinit();
+        try std.testing.expectEqual(@as(usize, 1048576 * 4), op_pipes.pmcgx_lut.length());
+        const lut_f16 = op_pipes.pmcgx_lut.slice(f16, 1048576 * 2);
+        var non_zero: usize = 0;
+        for ([_]usize{ 0, 1, 7, 1023, 65535, 524287, 1048575 }) |st_idx| {
+            const p0: f32 = @floatCast(lut_f16[2 * st_idx]);
+            const p1: f32 = @floatCast(lut_f16[2 * st_idx + 1]);
+            try std.testing.expect(std.math.isFinite(p0) and std.math.isFinite(p1));
+            if (p0 != 0 or p1 != 0) non_zero += 1;
+        }
+        try std.testing.expect(non_zero >= 6);
+
+        // Bit-exactness check: k3_situ_rotate vs k3_situ_mul + tf_exlr8_rotate across 16 pairs (8 active, 8 NOWHERE) x 3072 cols
+        const pairs_n: u32 = 16;
+        const halves: u32 = 24;
+        const z_blocks: u32 = 28;
+        const N: u32 = halves * 128;
+        const z_cols: u32 = z_blocks * 128;
+        const opts = mtl.ResourceOptions.shared;
+        const gu = try gpu.device.buffer(pairs_n * 2 * N * 2, opts);
+        defer gu.deinit();
+        const act_ref = try gpu.device.buffer(pairs_n * N * 2, opts);
+        defer act_ref.deinit();
+        const rot_ref = try gpu.device.buffer(pairs_n * N * 4, opts);
+        defer rot_ref.deinit();
+        const rot_fused = try gpu.device.buffer(pairs_n * N * 4, opts);
+        defer rot_fused.deinit();
+        const z_ref = try gpu.device.buffer(pairs_n * z_cols * 4, opts);
+        defer z_ref.deinit();
+        const z_fused = try gpu.device.buffer(pairs_n * z_cols * 4, opts);
+        defer z_fused.deinit();
+        const where_buf = try gpu.device.buffer(pairs_n * 4, opts);
+        defer where_buf.deinit();
+        const suh_buf = try gpu.device.buffer(pairs_n * 4, opts);
+        defer suh_buf.deinit();
+        const halves_buf = try gpu.device.buffer(2 * N * 2, opts);
+        defer halves_buf.deinit();
+        const signs_buf = try gpu.device.buffer(N, opts);
+        defer signs_buf.deinit();
+
+        const gu_s = gu.slice(u16, pairs_n * 2 * N);
+        for (gu_s, 0..) |*v, idx| {
+            const val: f32 = (@as(f32, @floatFromInt(idx % 97)) - 48.0) * 0.125;
+            v.* = @truncate(@as(u32, @bitCast(val)) >> 16);
+        }
+        const h_s = halves_buf.slice(f16, 2 * N);
+        for (h_s, 0..) |*v, idx| v.* = @floatCast((@as(f32, @floatFromInt(idx % 31)) - 15.0) * 0.0625);
+        const w_s = where_buf.slice(u32, pairs_n);
+        const suh_s = suh_buf.slice(u32, pairs_n);
+        for (0..pairs_n) |p| {
+            w_s[p] = if (p % 2 == 0) @intCast(p / 2) else 0xFFFFFFFF;
+            suh_s[p] = if (p % 4 == 0) 0 else N;
+        }
+        @memset(z_ref.slice(f32, pairs_n * z_cols), 42.0);
+        @memset(z_fused.slice(f32, pairs_n * z_cols), 42.0);
+        @memset(rot_ref.slice(f32, pairs_n * N), 0.0);
+        @memset(rot_fused.slice(f32, pairs_n * N), 0.0);
+
+        const cb_sr = gpu.queue.commandBuffer();
+        const enc_sr = cb_sr.compute(.serial);
+        gpu.k.situMul(enc_sr, .{ .buf = gu }, .{ .buf = act_ref }, .{ .buf = where_buf }, .{ .buf = z_ref }, .{
+            .rows = pairs_n,
+            .N = N,
+            .check_where = 1,
+            .z_cols = z_cols,
+            .beta = 4.0,
+            .lin = 25.0,
+        });
+        try k3.exlr8_projection.encodeRotate(
+            &op_pipes,
+            enc_sr,
+            .{ .buf = act_ref },
+            signs_buf,
+            halves_buf,
+            .{ .buf = rot_ref },
+            .{
+                .rows = 1,
+                .x_stride = pairs_n * N,
+                .r_stride = pairs_n * N,
+                .slot_cols = N,
+                .scales = 1,
+                .row_slots = pairs_n,
+            },
+            halves,
+            pairs_n,
+            .{ .buf = suh_buf },
+        );
+        gpu.k.situRotate(enc_sr, .{ .buf = gu }, .{ .buf = halves_buf }, .{ .buf = suh_buf }, .{ .buf = where_buf }, .{ .buf = rot_fused }, .{ .buf = z_fused }, .{
+            .rows = pairs_n,
+            .halves = halves,
+            .check_where = 1,
+            .z_blocks = z_blocks,
+            .per_row_scale = 1,
+            .beta = 4.0,
+            .lin = 25.0,
+        });
+        enc_sr.end();
+        cb_sr.commit();
+        cb_sr.wait();
+        if (cb_sr.failure() != null) return error.GpuFailed;
+
+        const r_ref_s = rot_ref.slice(u32, pairs_n * N);
+        const r_fus_s = rot_fused.slice(u32, pairs_n * N);
+        for (0..pairs_n) |p| {
+            if (w_s[p] != 0xFFFFFFFF) {
+                try std.testing.expectEqualSlices(u32, r_ref_s[p * N .. (p + 1) * N], r_fus_s[p * N .. (p + 1) * N]);
+            }
+        }
+        try std.testing.expectEqualSlices(u32, z_ref.slice(u32, pairs_n * z_cols), z_fused.slice(u32, pairs_n * z_cols));
+        std.debug.print("EXLR8_LUT_AND_SITU_ROTATE PASS: 4 MiB pmcgx_lut initialized and k3_situ_rotate bit-identical to situ_mul+rotate\n", .{});
+    }
+
+    // End-to-end synthetic Kimi K3.1 DSpark (k=7 greedy block + low-rank Markov head + SWA-16 ring + snapshot save/restore)
+    {
+        var ds_src: Synth = .{ .gpa = a, .device = gpu.device, .queue = gpu.queue, .k = &gpu.k };
+        defer ds_src.deinit();
+        var cds = c;
+        cds.dsa = .{ .heads = 32, .dim = 128, .topk = 8 };
+        var gds = try k3.graph.Graph.load(a, gpu.device, gpu.queue, &gpu.k, cds, ds_src.source());
+        defer gds.deinit();
+        ds_src.sync();
+
+        const m_plain = try M.init(a, &gds, gpu.device, gpu.queue, &gpu.k, 2, 128, ds_src.bufs.items);
+        defer m_plain.deinit();
+
+        const drafter = try k3.dspark.Drafter.initSynthetic(a, gpu.device, gpu.queue, &gpu.k, &gds, 2, k3.backend.gpu_rows);
+        defer drafter.deinit();
+        const m_ds = try M.initWithPairAndDrafter(a, &gds, gpu.device, gpu.queue, &gpu.k, null, drafter, 2, 128, ds_src.bufs.items);
+        defer m_ds.deinit();
+
+        const ds_prompt = [_]u32{ 2, 5, 9, 11, 3, 7, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71 };
+        const ref_greedy = try tokens(a, init.io, m_plain, &ds_prompt, null, null, null);
+        defer a.free(ref_greedy);
+        const ref_sampled = try tokens(a, init.io, m_plain, &ds_prompt, null, null, sample);
+        defer a.free(ref_sampled);
+
+        const runDspark = struct {
+            fn go(alloc: A, io_h: std.Io, md: *M, prm: []const u32, saved_snap: ?*k3.snapshot.Snap, smp: ?lanes.Sampling) !struct { out: []u32, drafted: u64 } {
+                var cfg_ds = try lanes.Config.init(alloc, md.facts(), k3.backend.window, k3.backend.window - 1);
+                defer cfg_ds.deinit(alloc);
+                cfg_ds.timed = false;
+                var clk: lanes.backend.WallClock = .{ .io = io_h };
+                var eng = lanes.Engine.init(alloc, &cfg_ds, md.backend(), clk.clock());
+                defer eng.deinit();
+                var st_s = try lanes.Stream.init(alloc, .{
+                    .id = "dspark_synth",
+                    .prompt = prm,
+                    .max_new = 8,
+                    .sampling = smp,
+                    .drafts = true,
+                    .reuse = if (saved_snap) |sp| .{ .saved = sp, .at = sp.position.pos } else .{},
+                });
+                defer st_s.deinit(alloc);
+                try eng.addStream(&st_s);
+                var rds: usize = 0;
+                while (eng.activeCount() > 0) : (rds += 1) {
+                    if (rds > 64) return error.SyntheticRoundLimit;
+                    try eng.step();
+                }
+                try std.testing.expectEqual(@as(usize, 8), st_s.emitted().len);
+                return .{ .out = try alloc.dupe(u32, st_s.emitted()), .drafted = eng.drafted };
+            }
+        }.go;
+
+        const got_greedy = try runDspark(a, init.io, m_ds, &ds_prompt, null, null);
+        defer a.free(got_greedy.out);
+        try std.testing.expectEqualSlices(u32, ref_greedy, got_greedy.out);
+        try std.testing.expect(got_greedy.drafted >= 7);
+
+        const got_sampled = try runDspark(a, init.io, m_ds, &ds_prompt, null, sample);
+        defer a.free(got_sampled.out);
+        try std.testing.expectEqualSlices(u32, ref_sampled, got_sampled.out);
+        try std.testing.expect(got_sampled.drafted >= 7);
+
+        // Snapshot save & restore with DSpark SWA ring across cut=18 (> SWA-16 wrap!)
+        const b_ds = m_ds.backend();
+        var pref_ds = try lanes.Stream.init(a, .{ .id = "ds_pref", .prompt = ds_prompt[0..18], .max_new = 0, .drafts = true });
+        defer pref_ds.deinit(a);
+        try b_ds.vtable.prefill(b_ds.ptr, &pref_ds);
+        const slot_ds = try m_ds.find(&pref_ds);
+        const snap_ds = try k3.snapshot.save(m_ds, slot_ds, pref_ds.prompt());
+        defer snap_ds.deinit(a);
+        b_ds.vtable.release(b_ds.ptr, &pref_ds);
+
+        const got_resumed = try runDspark(a, init.io, m_ds, &ds_prompt, snap_ds, null);
+        defer a.free(got_resumed.out);
+        try std.testing.expectEqualSlices(u32, ref_greedy, got_resumed.out);
+        std.debug.print("KIMI_DSPARK_SYNTHETIC PASS: k=7 greedy block + rank-128 Markov + SWA-16 ring exact (drafted={d}, greedy={any})\n", .{ got_greedy.drafted, got_greedy.out });
     }
 
     std.debug.print("KIMI_NATIVE_SYNTHETIC PASS: four layers, KDA/MLA and MXFP4 MoE; greedy and keyed sampled drafted=plain, concurrent=solo; five cuts and partial-verify replay resumed=fresh; cancelled prefill leaves fresh output exact; widest verify {d}\n", .{proposal.widest});

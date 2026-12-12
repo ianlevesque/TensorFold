@@ -10,11 +10,32 @@ const State = @import("state.zig").State;
 const round = @import("round.zig");
 const snapshot = @import("snapshot.zig");
 const follow = @import("follow.zig");
+const dspark_mod = @import("dspark.zig");
 const Kernels = @import("kernels.zig").Kernels;
 pub const gpu_rows: u32 = 256;
 pub const exlr8_gpu_rows: u32 = 1024;
 pub const window: u32 = 16;
-pub const Slot = struct { stream: ?*lanes.Stream = null, first: usize = 0, verified: usize = 0, start: u32 = 0 };
+pub const Slot = struct {
+    stream: ?*lanes.Stream = null,
+    first: usize = 0,
+    verified: usize = 0,
+    start: u32 = 0,
+    taps_pending: u32 = 0,
+    held: [window]u32 = @splat(0),
+    held_len: u32 = 0,
+};
+
+const dspark_prior = [_]f64{ 0.78, 0.72, 0.68, 0.64, 0.60, 0.56, 0.52 };
+const dspark_window_costs = [_]lanes.Cost{
+    .{ .width = 1, .ms = 110.0 },
+    .{ .width = 2, .ms = 112.0 },
+    .{ .width = 3, .ms = 114.0 },
+    .{ .width = 4, .ms = 116.0 },
+    .{ .width = 5, .ms = 118.0 },
+    .{ .width = 6, .ms = 120.0 },
+    .{ .width = 7, .ms = 122.0 },
+    .{ .width = 8, .ms = 124.0 },
+};
 
 pub const Metal = struct {
     a: std.mem.Allocator,
@@ -23,6 +44,7 @@ pub const Metal = struct {
     queue: mtl.Queue,
     k: *const Kernels,
     pair: ?*Pair = null,
+    dspark: ?*dspark_mod.Drafter = null,
     state: State,
     scratch: round.Scratch,
     slots: []Slot,
@@ -38,10 +60,14 @@ pub const Metal = struct {
     peer_snaps: std.AutoHashMapUnmanaged(u32, *snapshot.Snap) = .empty,
 
     pub fn init(a: std.mem.Allocator, graph: *Graph, device: mtl.Device, queue: mtl.Queue, k: *const Kernels, streams: u32, capacity: u32, source_buffers: []const mtl.Buffer) !*Metal {
-        return initWithPair(a, graph, device, queue, k, null, streams, capacity, source_buffers);
+        return initWithPairAndDrafter(a, graph, device, queue, k, null, null, streams, capacity, source_buffers);
     }
 
     pub fn initWithPair(a: std.mem.Allocator, graph: *Graph, device: mtl.Device, queue: mtl.Queue, k: *const Kernels, pair: ?*Pair, streams: u32, capacity: u32, source_buffers: []const mtl.Buffer) !*Metal {
+        return initWithPairAndDrafter(a, graph, device, queue, k, pair, null, streams, capacity, source_buffers);
+    }
+
+    pub fn initWithPairAndDrafter(a: std.mem.Allocator, graph: *Graph, device: mtl.Device, queue: mtl.Queue, k: *const Kernels, pair: ?*Pair, dspark: ?*dspark_mod.Drafter, streams: u32, capacity: u32, source_buffers: []const mtl.Buffer) !*Metal {
         if (streams == 0 or streams > 8 or capacity == 0) return error.InvalidKimiCapacity;
         const m = try a.create(Metal);
         errdefer a.destroy(m);
@@ -72,6 +98,7 @@ pub const Metal = struct {
             if (T == mtl.Buffer) try buffers.append(a, @field(scratch, f));
         try buffers.append(a, last);
         if (pair) |p| try buffers.append(a, p.wbuf);
+        if (dspark) |ds| try ds.buffers(&buffers, a);
         const resident = try device.residencySet(buffers.items.len);
         errdefer resident.deinit();
         for (buffers.items) |b| resident.add(b);
@@ -86,6 +113,7 @@ pub const Metal = struct {
             .queue = queue,
             .k = k,
             .pair = pair,
+            .dspark = dspark,
             .state = state,
             .scratch = scratch,
             .slots = slots,
@@ -130,7 +158,45 @@ pub const Metal = struct {
     }
 
     pub fn facts(m: *const Metal) lanes.Model {
+        if (m.dspark) |ds| {
+            return .{
+                .exact_width = window,
+                .hidden_rows = true,
+                .batch_rows = m.scratch.rows_max,
+                .max_streams = @intCast(m.slots.len),
+                .streams_exact = true,
+                .copy_drafts = false,
+                .mtp = true,
+                .speculate = true,
+                .speculate_early = false,
+                .fixed_draft_block = true,
+                .plain_guard = false,
+                .drafts = ds.cfg.block_size,
+                .draft_streams = true,
+                .draft_prior = dspark_prior[0..@min(dspark_prior.len, ds.cfg.block_size)],
+                .window_costs = &dspark_window_costs,
+                .mtp_step_ms = 0.8,
+            };
+        }
         return .{ .exact_width = window, .hidden_rows = true, .batch_rows = m.scratch.rows_max, .max_streams = @intCast(m.slots.len), .streams_exact = true, .copy_drafts = true };
+    }
+
+    pub fn flushPendingTaps(m: *Metal, slot: u32) !void {
+        const pending = m.slots[slot].taps_pending;
+        if (pending == 0) return;
+        m.slots[slot].taps_pending = 0;
+        if (m.dspark) |ds| {
+            try ds.absorbContiguous(m.scratch.part, slot, m.slots[slot].start, @intCast(m.slots[slot].first), pending);
+        }
+    }
+
+    fn flushAllPendingTaps(m: *Metal) !void {
+        if (m.dspark == null) return;
+        for (m.slots, 0..) |slot_rec, idx| {
+            if (slot_rec.stream != null and slot_rec.taps_pending > 0) {
+                try m.flushPendingTaps(@intCast(idx));
+            }
+        }
     }
 
     pub fn backend(m: *Metal) be.Backend {
@@ -160,6 +226,7 @@ pub const Metal = struct {
             const si: u32 = @intCast(i);
             try follow.sendReset(m, si);
             m.state.reset(si);
+            if (m.dspark) |ds| ds.resetSlot(si);
             slot.* = .{ .stream = s };
             errdefer slot.* = .{};
             if (s.reuse.saved) |ptr| {
@@ -181,6 +248,7 @@ pub const Metal = struct {
     pub fn runLocal(m: *Metal, segments: []const round.Segment, ids: []const u32) !void {
         if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
         for (ids) |id| if (id >= m.graph.c.vocab) return error.KimiTokenOutOfRange;
+        try m.flushAllPendingTaps();
         try m.scratch.load(&m.state, segments, ids);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
@@ -190,6 +258,7 @@ pub const Metal = struct {
         var local = @import("experts.zig").Local{ .k = m.k, .c = &m.graph.c, .first = ep.lo, .last = ep.hi };
         const only_last = segments.len == 1 and segments[0].commit and segments[0].rows > 1;
         const stage: @import("forward.zig").Stage = .{ .first = 0, .last = m.graph.c.layers, .layers = m.graph.layers, .head = &m.graph.head, .embed = m.graph.head.embed };
+        const taps = if (m.dspark) |ds| ds.taps() else null;
         stage.encode(.{
             .k = m.k,
             .c = &m.graph.c,
@@ -201,7 +270,7 @@ pub const Metal = struct {
             .exlr8_rt = if (m.graph.exlr8_rt) |*rt| rt else null,
             .exlr8_layers = m.graph.exlr8_layers.items,
             .only_last_logits = only_last,
-        }, &encoder, null) catch |err| {
+        }, &encoder, taps) catch |err| {
             encoder.end();
             return err;
         };
@@ -246,6 +315,7 @@ pub const Metal = struct {
         };
         const rows: u32 = @intCast(end - pos);
         try m.run(&.{.{ .slot = slot, .rows = rows, .commit = true }}, s.prompt()[pos..end]);
+        if (m.dspark) |ds| try ds.absorbContiguous(m.scratch.part, slot, pos, 0, rows);
         lanes.prefill_widths.completed(m.a, s, rows);
         m.storeLast(slot, rows - 1);
         try follow.sendAdvance(m, slot, rows, true, rows);
@@ -292,7 +362,9 @@ pub const Metal = struct {
             .value => |id| id,
             .handle => |h| try read(ptr, h),
         };
+        const cur_pos = m.state.streams[slot].pos;
         try m.run(&.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token});
+        if (m.dspark) |ds| try ds.absorbContiguous(m.scratch.part, slot, cur_pos, 0, 1);
         m.storeLast(slot, 0);
         try follow.sendAdvance(m, slot, 1, true, 1);
         m.state.advance(slot, 1, true, 1);
@@ -313,16 +385,18 @@ pub const Metal = struct {
         var total: usize = 0;
         for (windows, out, 0..) |w, o, i| {
             const n = w.rows();
-            if (n > window or total + n > m.scratch.rows_max or w.parents != null or w.held != 0 or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n) return error.KimiWindow;
             const slot = try m.find(w.stream);
+            if (n > window or total + n > m.scratch.rows_max or w.parents != null or w.held > m.slots[slot].held_len or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n) return error.KimiWindow;
             for (segments[0..i]) |s| if (s.slot == slot) return error.KimiWindow;
             for (w.positions, 0..) |p, row| if (p != @as(u64, m.state.streams[slot].pos) + row + 1) return error.KimiPosition;
             segments[i] = .{ .slot = slot, .rows = @intCast(n), .commit = false };
             ids[total] = w.pending;
-            @memcpy(ids[total + 1 ..][0..w.tokens.len], w.tokens);
+            @memcpy(ids[total + 1 ..][0..w.held], m.slots[slot].held[0..w.held]);
+            @memcpy(ids[total + 1 + w.held ..][0..w.tokens.len], w.tokens);
             m.slots[slot].start = m.state.streams[slot].pos;
             m.slots[slot].first = total;
             m.slots[slot].verified = n;
+            m.slots[slot].taps_pending = 0;
             total += n;
         }
         try m.run(segments[0..windows.len], ids[0..total]);
@@ -330,7 +404,9 @@ pub const Metal = struct {
         const all = m.scratch.logits.slice(u16, total * vocab);
         const words = (vocab + 31) / 32;
         for (windows, out, segments[0..windows.len]) |w, o, segment| {
-            @memcpy(o.drafts, w.tokens);
+            @memcpy(o.drafts[0..w.held], m.slots[segment.slot].held[0..w.held]);
+            @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+            m.slots[segment.slot].held_len = 0;
             for (o.sampled, 0..) |*sampled, r| {
                 const row = m.slots[segment.slot].first + r;
                 const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words ..][0..words] else &.{};
@@ -338,6 +414,7 @@ pub const Metal = struct {
             }
             const rec = m.slots[segment.slot];
             const kept: u32 = @intCast(o.sampled.len);
+            m.slots[segment.slot].taps_pending = if (m.dspark != null) kept else 0;
             m.storeLast(segment.slot, rec.first + o.sampled.len - 1);
             try follow.sendWindowPos(m, segment.slot, rec.start, @intCast(rec.verified), kept);
             windowPosition(&m.state, segment.slot, rec, kept);
@@ -355,23 +432,45 @@ pub const Metal = struct {
             const slot = try m.find(w.stream);
             const rec = m.slots[slot];
             const kept: u32 = @intCast(path.len);
+            if (m.dspark != null) m.slots[slot].taps_pending = kept;
             m.storeLast(slot, rec.first + path.len - 1);
             try follow.sendWindowPos(m, slot, rec.start, @intCast(rec.verified), kept);
             windowPosition(&m.state, slot, rec, kept);
             m.slots[slot].verified = 0;
         }
     }
-    fn draft(_: *anyopaque, requests: []const be.DraftRequest) !void {
-        for (requests) |r| if (r.depth != 0) return error.KimiNoDraftHead;
+    fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
+        const m = self(ptr);
+        for (requests) |r| {
+            const slot = try m.find(r.stream);
+            try m.flushPendingTaps(slot);
+            m.slots[slot].held_len = 0;
+            if (r.depth == 0) continue;
+            const ds = m.dspark orelse return error.KimiNoDraftHead;
+            if (r.position == 0) return error.KimiPosition;
+            const anchor: u32 = if (r.follow.len > 0)
+                r.follow[r.follow.len - 1]
+            else if (r.first) |feed| switch (feed) {
+                .value => |id| id,
+                .handle => |h| try read(ptr, h),
+            } else return error.KimiPosition;
+            const want = @min(r.depth, ds.cfg.block_size);
+            try ds.propose(m.scratch.part, slot, anchor, @intCast(r.position - 1), want, m.slots[slot].held[0..want]);
+            m.slots[slot].held_len = want;
+        }
     }
-    fn held(_: *anyopaque, _: *lanes.Stream, out: []u32) !void {
-        if (out.len != 0) return error.KimiNoDraftHead;
+    fn held(ptr: *anyopaque, s: *lanes.Stream, out: []u32) !void {
+        const m = self(ptr);
+        const slot = try m.find(s);
+        if (out.len > m.slots[slot].held_len) return error.KimiNoDraftHead;
+        @memcpy(out, m.slots[slot].held[0..out.len]);
     }
     fn release(ptr: *anyopaque, s: *lanes.Stream) void {
         const m = self(ptr);
         const slot = m.find(s) catch return;
         follow.sendReset(m, slot) catch |err| std.log.err("kimi_k3: peer missed release({d}): {s}", .{ slot, @errorName(err) });
         m.state.reset(slot);
+        if (m.dspark) |ds| ds.resetSlot(slot);
         m.slots[slot] = .{};
     }
 };

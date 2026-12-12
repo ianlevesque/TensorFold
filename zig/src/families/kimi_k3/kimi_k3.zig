@@ -18,9 +18,11 @@ pub const backend = @import("backend.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const exlr8_model = @import("exlr8_model.zig");
 pub const follow = @import("follow.zig");
+pub const dspark = @import("dspark.zig");
 
 test {
     std.testing.refAllDecls(@This());
 }
 
 pub const Pair = @import("core").pair.Pair;
+pub const exlr8_projection = @import("core").exlr8_projection;

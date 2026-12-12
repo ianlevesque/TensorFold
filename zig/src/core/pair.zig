@@ -118,11 +118,15 @@ pub const Pair = struct {
     fence: Fence = undefined,
     posted_ev: mtl.SharedEvent = undefined,
     landed_ev: mtl.SharedEvent = undefined,
+    use_shared_events: bool = false,
+    fast_seams: std.atomic.Value(bool) = .init(false),
     event_seams: std.atomic.Value(bool) = .init(false),
+    fast_seam: mtl.Pipeline = undefined,
     add_rms: mtl.Pipeline,
     argmax_pipe: mtl.Pipeline,
     pick_pipe: mtl.Pipeline,
     sum_bf16: mtl.Pipeline,
+    sum_bf16_wire: mtl.Pipeline = undefined,
     gather_bf16: mtl.Pipeline,
     /// Exchanges encoded so far: the same count on both Macs.
     x: u64 = 0,
@@ -157,6 +161,7 @@ pub const Pair = struct {
         errdefer posted_ev.deinit();
         const landed_ev = try device.sharedEvent();
         errdefer landed_ev.deinit();
+        const use_shared_events = platform.environment.read(bool, "TF_PAIR_SHARED_EVENT", false) catch false;
         const p = try gpa.create(Pair);
         p.* = .{
             .benchmark_allocator = gpa,
@@ -171,10 +176,13 @@ pub const Pair = struct {
             .fence = fence,
             .posted_ev = posted_ev,
             .landed_ev = landed_ev,
+            .use_shared_events = use_shared_events,
+            .fast_seam = try mtl.Pipeline.init(device, lib_m, "pair_fast_seam", false),
             .add_rms = try mtl.Pipeline.init(device, lib_m, "pair_add_rms", false),
             .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_argmax", false),
             .pick_pipe = try mtl.Pipeline.init(device, lib_m, "pair_pick", false),
             .sum_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_sum_bf16", false),
+            .sum_bf16_wire = try mtl.Pipeline.init(device, lib_m, "pair_sum_bf16_wire", false),
             .gather_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_gather_bf16", false),
             .bytes = try gpa.alloc(u32, JOBS),
         };
@@ -205,6 +213,7 @@ pub const Pair = struct {
             .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_solo_argmax", false),
             .pick_pipe = undefined,
             .sum_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_solo_sum_bf16", false),
+            .sum_bf16_wire = try mtl.Pipeline.init(device, lib_m, "pair_solo_sum_bf16_wire", false),
             .gather_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_solo_gather_bf16", false),
             .bytes = try gpa.alloc(u32, JOBS),
         };
@@ -230,6 +239,7 @@ pub const Pair = struct {
         errdefer posted_ev.deinit();
         const landed_ev = try device.sharedEvent();
         errdefer landed_ev.deinit();
+        const use_shared_events = platform.environment.read(bool, "TF_PAIR_SHARED_EVENT", false) catch false;
         const p = try gpa.create(Pair);
         p.* = .{
             .benchmark_allocator = gpa,
@@ -244,10 +254,13 @@ pub const Pair = struct {
             .fence = fence,
             .posted_ev = posted_ev,
             .landed_ev = landed_ev,
+            .use_shared_events = use_shared_events,
+            .fast_seam = try mtl.Pipeline.init(device, lib_m, "pair_fast_seam", false),
             .add_rms = try mtl.Pipeline.init(device, lib_m, "pair_add_rms", false),
             .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_argmax", false),
             .pick_pipe = try mtl.Pipeline.init(device, lib_m, "pair_pick", false),
             .sum_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_sum_bf16", false),
+            .sum_bf16_wire = try mtl.Pipeline.init(device, lib_m, "pair_sum_bf16_wire", false),
             .gather_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_gather_bf16", false),
             .bytes = try gpa.alloc(u32, JOBS),
         };
@@ -367,7 +380,33 @@ pub const Pair = struct {
     }
 
 
-    /// After `part()` was written with `rows x width` fp32 partials: exchange via SharedEvent seam and write `bf16(rank0 + rank1)` to `out`.
+    fn encodeSeam(p: *Pair, e: *mtl.ComputeEncoder, x64: u64) void {
+        if (p.use_shared_events) {
+            p.event_seams.store(true, .release);
+            seam64(e, p.fence, p.posted_ev, p.landed_ev, x64);
+            return;
+        }
+        p.fast_seams.store(true, .release);
+        e.barrier();
+        e.setPipeline(p.fast_seam);
+        e.setBuffer(p.wbuf, p.l.sync(), 0);
+        e.setValue([2]u32{ @truncate(x64), @truncate(x64 >> 32) }, 1);
+        e.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
+        e.barrier();
+    }
+
+    fn fastPostedReached(p: *const Pair, target: u64) bool {
+        const hi = @atomicLoad(u32, p.word32(p.l.sync() + 33 * 4), .acquire);
+        const lo = @atomicLoad(u32, p.word32(p.l.sync() + 32 * 4), .acquire);
+        return (@as(u64, hi) << 32 | @as(u64, lo)) >= target;
+    }
+
+    fn fastLandedStore(p: *Pair, val: u64) void {
+        @atomicStore(u32, p.word32(p.l.sync() + 64 * 4), @truncate(val), .release);
+        @atomicStore(u32, p.word32(p.l.sync() + 65 * 4), @truncate(val >> 32), .release);
+    }
+
+    /// After `part()` was written with `rows x width` fp32 partials: exchange via seam and write `bf16(rank0 + rank1)` to `out`.
     pub fn sumBf16(p: *Pair, e: *mtl.ComputeEncoder, out: Ref, rows: u32, width: u32, stride: u32) void {
         const x64 = p.queue64(@as(usize, rows) * width * 4);
         const x: u32 = @truncate(x64);
@@ -379,14 +418,81 @@ pub const Pair = struct {
             e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
             return;
         }
-        p.event_seams.store(true, .release);
-        seam64(e, p.fence, p.posted_ev, p.landed_ev, x64);
+        p.encodeSeam(e, x64);
         e.setPipeline(p.sum_bf16);
         e.setBuffer(p.wbuf, p.l.sync(), 0);
         e.setValue(PairRows{ .width = width, .stride = stride, .rank = p.rank, .x = x, .eps = 0 }, 1);
         e.setBuffer(p.wbuf, p.l.send(x64), 2);
         e.setBuffer(p.wbuf, p.l.recv(x64), 3);
         e.setBuffer(out.buf, out.off, 4);
+        e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+    }
+
+    /// After `part()` was written with `rows x width` bf16 partials (`width` even, 2 B/elem): exchange via seam and write `bf16(rank0 + rank1)` to `out`.
+    pub fn sumBf16Wire(p: *Pair, e: *mtl.ComputeEncoder, out: Ref, rows: u32, width: u32, stride: u32) void {
+        std.debug.assert(width % 2 == 0 and stride % 2 == 0);
+        const x64 = p.queue64(@as(usize, rows) * width * 2);
+        const x: u32 = @truncate(x64);
+        if (p.solo) {
+            e.setPipeline(p.sum_bf16_wire);
+            e.setValue(PairRows{ .width = width, .stride = stride, .rank = p.rank, .x = x, .eps = 0 }, 0);
+            e.setBuffer(p.wbuf, p.l.send(x64), 1);
+            e.setBuffer(out.buf, out.off, 2);
+            e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+            return;
+        }
+        p.encodeSeam(e, x64);
+        e.setPipeline(p.sum_bf16_wire);
+        e.setBuffer(p.wbuf, p.l.sync(), 0);
+        e.setValue(PairRows{ .width = width, .stride = stride, .rank = p.rank, .x = x, .eps = 0 }, 1);
+        e.setBuffer(p.wbuf, p.l.send(x64), 2);
+        e.setBuffer(p.wbuf, p.l.recv(x64), 3);
+        e.setBuffer(out.buf, out.off, 4);
+        e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+    }
+
+    /// Exchange two contiguous bf16 partial tensors (`rows x width_a` followed by `rows x width_b`, 2 B/elem) in one seam
+    /// and write `bf16(rank0 + rank1)` to `out_a` and `out_b`.
+    pub fn sumBf16WireTwo(
+        p: *Pair,
+        e: *mtl.ComputeEncoder,
+        out_a: Ref,
+        width_a: u32,
+        stride_a: u32,
+        out_b: Ref,
+        width_b: u32,
+        stride_b: u32,
+        rows: u32,
+    ) void {
+        std.debug.assert(width_a % 2 == 0 and stride_a % 2 == 0 and width_b % 2 == 0 and stride_b % 2 == 0);
+        const bytes_a = @as(usize, rows) * width_a * 2;
+        const bytes_b = @as(usize, rows) * width_b * 2;
+        const x64 = p.queue64(bytes_a + bytes_b);
+        const x: u32 = @truncate(x64);
+        if (p.solo) {
+            e.setPipeline(p.sum_bf16_wire);
+            e.setValue(PairRows{ .width = width_a, .stride = stride_a, .rank = p.rank, .x = x, .eps = 0 }, 0);
+            e.setBuffer(p.wbuf, p.l.send(x64), 1);
+            e.setBuffer(out_a.buf, out_a.off, 2);
+            e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+            e.setValue(PairRows{ .width = width_b, .stride = stride_b, .rank = p.rank, .x = x, .eps = 0 }, 0);
+            e.setBuffer(p.wbuf, p.l.send(x64) + bytes_a, 1);
+            e.setBuffer(out_b.buf, out_b.off, 2);
+            e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+            return;
+        }
+        p.encodeSeam(e, x64);
+        e.setPipeline(p.sum_bf16_wire);
+        e.setBuffer(p.wbuf, p.l.sync(), 0);
+        e.setValue(PairRows{ .width = width_a, .stride = stride_a, .rank = p.rank, .x = x, .eps = 0 }, 1);
+        e.setBuffer(p.wbuf, p.l.send(x64), 2);
+        e.setBuffer(p.wbuf, p.l.recv(x64), 3);
+        e.setBuffer(out_a.buf, out_a.off, 4);
+        e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+        e.setValue(PairRows{ .width = width_b, .stride = stride_b, .rank = p.rank, .x = x, .eps = 0 }, 1);
+        e.setBuffer(p.wbuf, p.l.send(x64) + bytes_a, 2);
+        e.setBuffer(p.wbuf, p.l.recv(x64) + bytes_a, 3);
+        e.setBuffer(out_b.buf, out_b.off, 4);
         e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
     }
 
@@ -419,8 +525,7 @@ pub const Pair = struct {
             e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
             return;
         }
-        p.event_seams.store(true, .release);
-        seam64(e, p.fence, p.posted_ev, p.landed_ev, x64);
+        p.encodeSeam(e, x64);
         e.setPipeline(p.sum_bf16);
         e.setBuffer(p.wbuf, p.l.sync(), 0);
         e.setValue(PairRows{ .width = width_a, .stride = stride_a, .rank = p.rank, .x = x, .eps = 0 }, 1);
@@ -448,8 +553,7 @@ pub const Pair = struct {
             e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
             return;
         }
-        p.event_seams.store(true, .release);
-        seam64(e, p.fence, p.posted_ev, p.landed_ev, x64);
+        p.encodeSeam(e, x64);
         e.setPipeline(p.gather_bf16);
         e.setBuffer(p.wbuf, p.l.sync(), 0);
         e.setValue(PairRows{ .width = half_width, .stride = out_stride, .rank = p.rank, .x = x, .eps = 0 }, 1);
@@ -541,14 +645,24 @@ pub const Pair = struct {
         raise();
         var next_x64: u64 = 1;
         while (!p.stop.load(.acquire)) {
-            if (p.queued64.load(.acquire) < next_x64 or p.posted_ev.value() < next_x64) {
+            if (p.queued64.load(.acquire) < next_x64) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const is_fast = p.fast_seams.load(.acquire);
+            if (is_fast) {
+                if (!p.fastPostedReached(next_x64)) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+            } else if (p.posted_ev.value() < next_x64) {
                 std.atomic.spinLoopHint();
                 continue;
             }
             const n = p.bytes[@as(usize, @intCast(next_x64 % JOBS))];
             @memcpy(p.win[p.l.recv(next_x64)..][0..n], p.win[p.l.send(next_x64)..][0..n]);
             @atomicStore(u64, p.word64(p.l.flags() + FLAG), next_x64, .release);
-            p.landed_ev.set(next_x64);
+            if (is_fast) p.fastLandedStore(next_x64) else p.landed_ev.set(next_x64);
             next_x64 += 1;
         }
     }
@@ -582,7 +696,9 @@ pub const Pair = struct {
             const now = platform.c.mach_absolute_time();
             p.heartbeatAndProbe(now, &beat_at, &probe_at, next_x64 - 1);
 
-            if (p.event_seams.load(.acquire)) {
+            const is_fast = p.fast_seams.load(.acquire);
+            const is_event = p.event_seams.load(.acquire);
+            if (is_fast or is_event) {
                 if (p.queued64.load(.acquire) < next_x64) {
                     post_armed = 0;
                     idle += 1;
@@ -592,7 +708,8 @@ pub const Pair = struct {
                     } else std.atomic.spinLoopHint();
                     continue;
                 }
-                if (!p.failed.load(.acquire) and p.posted_ev.value() < next_x64) {
+                const gpu_posted = if (is_fast) p.fastPostedReached(next_x64) else p.posted_ev.value() >= next_x64;
+                if (!p.failed.load(.acquire) and !gpu_posted) {
                     if (post_armed == 0) post_armed = now;
                     if (now -% post_armed > post_timeout_ms * ticks_per_ms) {
                         std.log.err("pair rank {d}: GPU never reached seam {d} within {d} ms", .{ p.rank, next_x64, post_timeout_ms });
@@ -622,11 +739,11 @@ pub const Pair = struct {
                     std.atomic.spinLoopHint();
                 }
                 if (p.failed.load(.acquire)) {
-                    _ = @atomicRmw(u32, p.word32(p.l.sync() + 16 * 4), .Add, 1, .monotonic);
+                    _ = @atomicRmw(u32, p.word32(p.l.sync() + 16 * 4), .Add, 1, .release);
                     @atomicStore(u64, p.word64(p.l.flags() + FLAG), next_x64, .release);
-                    p.landed_ev.set(seam_failed);
+                    if (is_fast) p.fastLandedStore(seam_failed) else p.landed_ev.set(seam_failed);
                 } else {
-                    p.landed_ev.set(next_x64);
+                    if (is_fast) p.fastLandedStore(next_x64) else p.landed_ev.set(next_x64);
                 }
                 next_x64 += 1;
                 next_x +%= 1;

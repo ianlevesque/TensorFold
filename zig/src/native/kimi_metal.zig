@@ -19,6 +19,7 @@ const Host = struct {
     pair: ?*Pair = null,
     shards: ?family.shards.Shards = null,
     graph: ?family.graph.Graph = null,
+    dspark: ?*family.dspark.Drafter = null,
     metal: ?*M = null,
     cache: ?api.prompt_cache.Store = null,
     config: ?lanes.Config = null,
@@ -45,6 +46,7 @@ const Host = struct {
         if (h.core) |*core| core.deinit();
         if (h.config) |*config| config.deinit(h.a);
         if (h.metal) |m| m.deinit();
+        if (h.dspark) |ds| ds.deinit();
         if (h.graph) |*graph| graph.deinit();
         if (h.shards) |*shards| shards.deinit();
         if (h.gpu) |*gpu| gpu.deinit();
@@ -63,7 +65,8 @@ const Host = struct {
         const h: *Host = @ptrCast(@alignCast(ptr));
         const g = &h.graph.?;
         const kh = g.plan.kdaHeads(&g.c);
-        return family.snapshot.boundWithHeads(&g.c, kh.hi - kh.lo, at, family.backend.window);
+        const extra: u64 = if (h.dspark) |ds| ds.snapBytes(at) else 0;
+        return family.snapshot.boundWithHeads(&g.c, kh.hi - kh.lo, at, family.backend.window) + extra;
     }
     fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) !api.prompt_cache.Saved {
         const h: *Host = @ptrCast(@alignCast(ptr));
@@ -114,7 +117,7 @@ pub fn refusal(o: api.Open) ?[]const u8 {
     if (o.vision != null) return "Kimi: image input is not supported by this text adapter";
     if (o.kv8 or o.prompt_int8) return "Kimi: this adapter retains bf16 activations and the exact latent cache";
     if (o.precision) |p| if (p != .full) return "Kimi: --precision checkpoint is unsupported; use full";
-    if (o.drafter != null or o.mtp_drafts != null or o.mtp_confidence != null) return "Kimi: external draft heads are not implemented; exact context-copy drafts remain available";
+    if (o.mtp_drafts != null or o.mtp_confidence != null) return "Kimi: MTP confidence flags are unsupported; pass --drafter <dspark-dir> for DSpark k=7 drafting";
     if (o.slide or o.learn != null or o.learn_conversations or o.recall or o.record != null or o.spill != .off) return "Kimi: learned states and on-disk prompt states are not implemented";
     if (o.loops != null) return "Kimi: --loops is for a looped model, not this fixed-layer graph";
     if (o.policy.len != 0) return "Kimi: --policy is unsupported";
@@ -167,14 +170,16 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const ram = mtl.ResidencySet.totalRam() orelse return error.KimiUnknownMemoryBudget;
     const limit = ram / 100 * mtl.ResidencySet.share_percent;
     const fill_rows: u32 = if (is_exlr8) family.backend.exlr8_gpu_rows else family.backend.gpu_rows;
+    const dspark_dir: ?[]const u8 = if (o.drafts) o.drafter else null;
+    const dspark_fixed: u64 = if (dspark_dir != null) family.dspark.Drafter.estimateBytes(&c, streams, tp_guess) else 0;
     const fixed = (if (is_exlr8) @as(u64, 6) else 4) * GiB + family.snapshot.boundWithHeads(&c, local_heads, @intCast(capacity), family.backend.window) * streams;
 
     if (is_exlr8) {
         const ex_w = family.exlr8_model.exlr8WeightBytes(c, tp_guess);
-        try budget(a, ex_w.dense_prepared + ex_w.experts_mapped + fixed + cache, limit, problem);
+        try budget(a, ex_w.dense_prepared + ex_w.experts_mapped + fixed + dspark_fixed + cache, limit, problem);
     } else {
         const weight = try family.graph.weightBytes(gpa, c);
-        try budget(a, weight.source + weight.prepared + fixed + cache, limit, problem);
+        try budget(a, weight.source + weight.prepared + fixed + dspark_fixed + cache, limit, problem);
     }
 
     const t0 = mtl.clock.seconds();
@@ -204,7 +209,8 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     if (is_exlr8) {
         const ex_w = family.exlr8_model.exlr8WeightBytes(c, tp);
         const rank_cache: u64 = if (rank == 0) cache else 0;
-        try budget(a, ex_w.dense_prepared + ex_w.experts_mapped + fixed + rank_cache, working_limit, problem);
+        const rank_dspark: u64 = if (rank == 0 and dspark_dir != null) family.dspark.Drafter.estimateBytes(&c, streams, tp) else 0;
+        try budget(a, ex_w.dense_prepared + ex_w.experts_mapped + fixed + rank_dspark + rank_cache, working_limit, problem);
         h.graph = try family.graph.Graph.loadExlr8(gpa, io, gpu.device, gpu.queue, &gpu.k, c, plan, o.dir, fill_rows);
     } else {
         if (tp != 1) return error.UnsupportedKimiShardsTp;
@@ -212,12 +218,16 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         h.shards = try family.shards.Shards.open(gpa, io, gpu.device, o.dir);
         var physical: u64 = 0;
         for (h.shards.?.files.items) |file| physical += (try std.Io.Dir.cwd().statFile(io, file.path, .{})).size;
-        try budget(a, @max(weight.source, physical) + weight.prepared + fixed + cache, working_limit, problem);
+        try budget(a, @max(weight.source, physical) + weight.prepared + fixed + dspark_fixed + cache, working_limit, problem);
         h.graph = try family.graph.Graph.load(gpa, gpu.device, gpu.queue, &gpu.k, c, h.shards.?.source());
         try h.shards.?.buffers(&buffers, gpa);
     }
 
-    h.metal = try M.initWithPair(gpa, &h.graph.?, gpu.device, gpu.queue, &gpu.k, h.pair, streams, @intCast(capacity), buffers.items);
+    if (rank == 0) if (dspark_dir) |ddir| {
+        h.dspark = try family.dspark.Drafter.load(gpa, io, gpu.device, gpu.queue, &gpu.k, &h.graph.?, o.dir, ddir, streams, fill_rows);
+    };
+
+    h.metal = try M.initWithPairAndDrafter(gpa, &h.graph.?, gpu.device, gpu.queue, &gpu.k, h.pair, h.dspark, streams, @intCast(capacity), buffers.items);
     const m = h.metal.?;
     var actual: u64 = m.last.length();
     inline for (@typeInfo(family.round.Scratch).@"struct".field_names, @typeInfo(family.round.Scratch).@"struct".field_types) |f, T| {
@@ -231,8 +241,9 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     if (h.pair) |p| try p.ready();
 
     var facts = m.facts();
-    facts.copy_drafts = o.drafts;
+    facts.copy_drafts = o.drafts and h.dspark == null;
     h.config = try lanes.Config.init(gpa, facts, family.backend.window, family.backend.window - 1);
+    if (h.dspark != null) h.config.?.timed = false;
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.config.?, m.backend(), h.clock.clock());
     const rank0 = rank == 0;
@@ -249,7 +260,12 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .prompt_cache = rank0 and cache > 0,
         .warm_turns = rank0 and cache > 0,
         .plain_only = !o.drafts,
-        .policy = if (is_exlr8) "Kimi K3.1 Pro EXLR8 v4 + DSA top-2048 MLA on Metal" else "Kimi resident Metal adapter",
+        .policy = if (is_exlr8 and h.dspark != null)
+            "Kimi K3.1 Pro EXLR8 v4 + DSA top-2048 MLA + DSpark k=7 on Metal"
+        else if (is_exlr8)
+            "Kimi K3.1 Pro EXLR8 v4 + DSA top-2048 MLA on Metal"
+        else
+            "Kimi resident Metal adapter",
     });
     if (h.pair) |p| {
         h.host.?.health = if (p.solo) .{ .ctx = h, .read = Host.healthy } else p.healthSource(api.HealthSource);
@@ -260,7 +276,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     h.warm = .{ .queue = gpu.queue, .scratch = m.last };
     h.host.?.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
     if (rank0 and cache > 0) {
-        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } }, .{ .chunk = 256, .min_prompt = 0, .warm = .on, .repeat_min = 1 }, cache);
+        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } }, .{ .chunk = 256, .min_prompt = 0, .warm = .waits, .repeat_min = 1 }, cache);
         if (o.keep) |n| h.cache.?.most = @intCast(n);
         h.host.?.cache = &h.cache.?;
         h.host.?.info_.prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = Host.snapBytes(h, 1) };

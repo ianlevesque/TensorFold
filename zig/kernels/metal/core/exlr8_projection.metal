@@ -96,14 +96,17 @@ inline uint3 tf_exlr8_job_words(const device uint* tile, uint lane, TfExlr8Lane 
   if constexpr (K >= 2) return tf_exlr8_words<K>(tile, lane);
   else return uint3(tile[L.i0], tile[L.i1], tile[L.i2]);
 }
-template <uint K>
-inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L, thread typename TfExlr8Weight<K>::Type (&w)[8]) {
+template <uint K, bool UseLut = false>
+inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L,
+                                thread typename TfExlr8Weight<K>::Type (&w)[8],
+                                const device half2* lut = nullptr) {
   if constexpr (K >= 2) tf_exlr8_unpack<K>(t, lane, w);
   else if constexpr (K == 1) {
     const ulong hi = (ulong(t.x) << 32) | t.y;
     const ulong bits = L.off ? (hi << L.off) | ((ulong(t.z) << L.off) >> 32) : hi;
     for (uint jj = 0; jj < 4u; ++jj) {
-      const half2 p = tf_e8_pmcgx_pair(uint(bits >> (44u - jj * L.h)) & 0xFFFFFu);
+      const uint st = uint(bits >> (44u - jj * L.h)) & 0xFFFFFu;
+      const half2 p = UseLut ? lut[st] : tf_e8_pmcgx_pair(st);
       w[2u * jj] = p.x;
       w[2u * jj + 1u] = p.y;
     }
@@ -111,11 +114,11 @@ inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L, thr
 }
 
 // A simdgroup owns a 16-column tile (lane 4 c + q: cols c, c + 8, rows 2 q, +1, +8, +9); members map rows x << 16 | y.
-template <uint K, uint R>
+template <uint K, uint R, bool UseLut = false>
 inline void tf_exlr8_job(const device float* X, const device uchar* W, const device ulong* bases,
                          const device half* halves, const device char* signs, TfExlr8Rows a,
                          TfExlr8Job j, device uchar* Y, const device uint* members, uint sg, uint lane, uint tid,
-                         threadgroup float* xs, threadgroup float* zs) {
+                         threadgroup float* xs, threadgroup float* zs, const device half2* lut = nullptr) {
   const TfExlr8Lane L = K < 2 ? tf_exlr8_lane(j.k, lane) : TfExlr8Lane{0, 0, 0, 0, 0};
   const uint TB = K >= 2 ? 32 * K : 16 * L.h;
   constexpr bool alternate = R <= 4;
@@ -137,7 +140,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
           const uint3 now = next;
           next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
           typename TfExlr8Weight<K>::Type w[8];
-          tf_exlr8_job_unpack<K>(now, lane, j.k, L, w);
+          tf_exlr8_job_unpack<K, UseLut>(now, lane, j.k, L, w, lut);
           const device float* x = xb + 16 * r + r0;
           const float2 lo = *reinterpret_cast<const device float2*>(x);
           const float2 hi = *reinterpret_cast<const device float2*>(x + 8);
@@ -164,7 +167,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
           const uint3 now = next;
           next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
           typename TfExlr8Weight<K>::Type w[8];
-          tf_exlr8_job_unpack<K>(now, lane, j.k, L, w);
+          tf_exlr8_job_unpack<K, UseLut>(now, lane, j.k, L, w, lut);
           const threadgroup float* x = tile + 16 * r + r0;
           const float2 lo = *reinterpret_cast<const threadgroup float2*>(x);
           const float2 hi = *reinterpret_cast<const threadgroup float2*>(x + 8);
@@ -193,7 +196,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
         const uint3 now = next;
         next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
         typename TfExlr8Weight<K>::Type w[8];
-        tf_exlr8_job_unpack<K>(now, lane, j.k, L, w);
+        tf_exlr8_job_unpack<K, UseLut>(now, lane, j.k, L, w, lut);
         for (uint i = 0; i < R; ++i) {
           const threadgroup float* x = tile + i * 128 + 16 * r + r0;
           const float2 lo = *reinterpret_cast<const threadgroup float2*>(x);
@@ -244,11 +247,12 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
 }
 
 // S sets of 8 simdgroups take a job's blocks round-robin; set 0 folds every block's sums in block order, as one set.
-template <uint K, uint R, uint S>
+template <uint K, uint R, uint S, bool UseLut = false>
 inline void tf_exlr8_split(const device float* X, const device uchar* W, const device ulong* bases,
                            const device half* halves, const device char* signs, TfExlr8Rows a,
                            TfExlr8Job j, device uchar* Y, const device uint* members, uint sg, uint lane, uint tid,
-                           threadgroup float* xs, threadgroup float* ps, threadgroup float* zs) {
+                           threadgroup float* xs, threadgroup float* ps, threadgroup float* zs,
+                           const device half2* lut = nullptr) {
   const TfExlr8Lane L = K < 2 ? tf_exlr8_lane(j.k, lane) : TfExlr8Lane{0, 0, 0, 0, 0};
   const uint TB = K >= 2 ? 32 * K : 16 * L.h;
   const uint set = sg / 8, ct = sg % 8;
@@ -271,7 +275,7 @@ inline void tf_exlr8_split(const device float* X, const device uchar* W, const d
       const uint3 now = next;
       next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + ct * TB), lane, L);
       typename TfExlr8Weight<K>::Type w[8];
-      tf_exlr8_job_unpack<K>(now, lane, j.k, L, w);
+      tf_exlr8_job_unpack<K, UseLut>(now, lane, j.k, L, w, lut);
       for (uint i = 0; i < R; ++i) {
         const threadgroup float* x = xs + (set * R + i) * 128 + 16 * r + r0;
         const float2 lo = *reinterpret_cast<const threadgroup float2*>(x);
@@ -333,7 +337,7 @@ inline void tf_exlr8_split(const device float* X, const device uchar* W, const d
                                    const device ulong* bases [[buffer(2)]], const device half* halves [[buffer(3)]], \
                                    const device char* signs [[buffer(4)]], const device TfExlr8Job* jobs [[buffer(5)]], \
                                    constant TfExlr8Rows& a [[buffer(6)]], device uchar* Y [[buffer(7)]],             \
-                                   const device uint* members [[buffer(8)]],                                         \
+                                   const device uint* members [[buffer(8)]], const device half2* lut [[buffer(9)]],  \
                                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
                                    uint tid [[thread_index_in_threadgroup]], uint job [[threadgroup_position_in_grid]]) { \
     threadgroup float xs[R * 128], zs[R * 128];                                                                     \
@@ -343,7 +347,7 @@ inline void tf_exlr8_split(const device float* X, const device uchar* W, const d
       case 3: tf_exlr8_job<3, R>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs); break;       \
       case 4: tf_exlr8_job<4, R>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs); break;       \
       default:                                                                                                       \
-        if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_job<1, R>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs); \
+        if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_job<1, R, true>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs, lut); \
         else if (j.k & 65536u) tf_exlr8_job<0, R>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, zs); \
         break;                                                                                                       \
     }                                                                                                                \
@@ -357,7 +361,7 @@ TF_EXLR8_RESERVE_256 void tf_exlr8_project_16(const device float* X [[buffer(0)]
                                               const device ulong* bases [[buffer(2)]], const device half* halves [[buffer(3)]],
                                               const device char* signs [[buffer(4)]], const device TfExlr8Job* jobs [[buffer(5)]],
                                               constant TfExlr8Rows& a [[buffer(6)]], device uchar* Y [[buffer(7)]],
-                                              const device uint* members [[buffer(8)]],
+                                              const device uint* members [[buffer(8)]], const device half2* lut [[buffer(9)]],
                                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                               uint tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
   threadgroup float xs[16 * 128], zs[16 * 128];
@@ -373,7 +377,7 @@ TF_EXLR8_RESERVE_256 void tf_exlr8_project_16(const device float* X [[buffer(0)]
     case 3: tf_exlr8_job<3, 16>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs); break;
     case 4: tf_exlr8_job<4, 16>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs); break;
     default:
-      if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_job<1, 16>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs);
+      if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_job<1, 16, true>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs, lut);
       else if (j.k & 65536u) tf_exlr8_job<0, 16>(x, W, bases, halves, signs, b, j, y, members, sg, lane, tid, xs, zs);
       break;
   }
@@ -384,7 +388,7 @@ TF_EXLR8_RESERVE_256 void tf_exlr8_project_16(const device float* X [[buffer(0)]
                                        const device ulong* bases [[buffer(2)]], const device half* halves [[buffer(3)]], \
                                        const device char* signs [[buffer(4)]], const device TfExlr8Job* jobs [[buffer(5)]], \
                                        constant TfExlr8Rows& a [[buffer(6)]], device uchar* Y [[buffer(7)]],         \
-                                       const device uint* members [[buffer(8)]],                                     \
+                                       const device uint* members [[buffer(8)]], const device half2* lut [[buffer(9)]], \
                                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
                                        uint tid [[thread_index_in_threadgroup]], uint job [[threadgroup_position_in_grid]]) { \
     threadgroup float xs[S * R * 128], ps[(S - 1) * R * 512], zs[R * 128];                                         \
@@ -394,7 +398,7 @@ TF_EXLR8_RESERVE_256 void tf_exlr8_project_16(const device float* X [[buffer(0)]
       case 3: tf_exlr8_split<3, R, S>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs); break; \
       case 4: tf_exlr8_split<4, R, S>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs); break; \
       default:                                                                                                       \
-        if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_split<1, R, S>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs); \
+        if ((j.k & 0x3FF00u) == 0x10200u) tf_exlr8_split<1, R, S, true>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs, lut); \
         else if (j.k & 65536u) tf_exlr8_split<0, R, S>(X, W, bases, halves, signs, a, j, Y, members, sg, lane, tid, xs, ps, zs); \
         break;                                                                                                       \
     }                                                                                                                \
@@ -444,6 +448,11 @@ kernel void tf_exlr8_combine(const device float* Z [[buffer(0)]], const device f
     const float scale = a.sign == TF_NONE ? 0.0078125f : float(signs[a.sign + c]) * 0.0078125f;
     tf_exlr8_store(Y, ulong(row) * a.y_stride + c, v[q] * scale, a.y_f32);
   }
+}
+
+// Precomputed 1,048,576-entry half2 SLC lookup table for all 20-bit EXLR8 v4 pmcgx E4M3 states (4.00 MiB, bit-exact).
+kernel void tf_exlr8_init_pmcgx_lut(device half2* lut [[buffer(0)]], uint s [[thread_position_in_grid]]) {
+  if (s < 1048576u) lut[s] = tf_e8_pmcgx_pair(s);
 }
 
 // Qualification: every state's weight, for the host to compare with its own codebook bit for bit.

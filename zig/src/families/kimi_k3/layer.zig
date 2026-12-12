@@ -49,8 +49,8 @@ fn rowsAllReduce(x: Ctx, e: *mtl.ComputeEncoder, in: Ref, w: anytype, out: Ref, 
         return;
     }
     const p = x.pair.?;
-    x.k.rows(e.*, in, w.ref, toKRef(p.part()), x.sc.ref("part"), true, .{ .K = K, .N = N, .rows = x.sc.rows, .x_stride = x_stride, .y_stride = N });
-    p.sumBf16(e, toPRef(out), x.sc.rows, N, y_stride);
+    x.k.rows(e.*, in, w.ref, toKRef(p.part()), x.sc.ref("part"), false, .{ .K = K, .N = N, .rows = x.sc.rows, .x_stride = x_stride, .y_stride = N });
+    p.sumBf16Wire(e, toPRef(out), x.sc.rows, N, y_stride);
 }
 
 /// The residual step before attention (`pre`) or before the MLP, ending in that sublayer's normed input (xin).

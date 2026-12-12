@@ -3,6 +3,33 @@
 using namespace metal;
 
 constant constexpr uint POSTED = 0, GAVE_UP = 16;
+constant constexpr uint FAST_POSTED_LO = 32, FAST_POSTED_HI = 33;
+constant constexpr uint FAST_LANDED_LO = 64, FAST_LANDED_HI = 65;
+
+// Single-threadgroup in-encoder atomic fast-sync seam (flanked by MTLBarrierScopeBuffers):
+// publishes 64-bit seam x to the host MCDMA relay thread and waits for the peer's RDMA signal without closing the encoder.
+kernel void pair_fast_seam(device atomic_uint* sync [[buffer(0)]], constant uint2& x64 [[buffer(1)]],
+                           uint t [[thread_index_in_threadgroup]]) {
+  if (t != 0u) return;
+  if (atomic_load_explicit(&sync[GAVE_UP], memory_order_relaxed) != 0u) return;
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  atomic_store_explicit(&sync[FAST_POSTED_LO], x64.x, memory_order_relaxed);
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  atomic_store_explicit(&sync[FAST_POSTED_HI], x64.y, memory_order_relaxed);
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  uint polls = 0u;
+  while (true) {
+    if (atomic_load_explicit(&sync[GAVE_UP], memory_order_relaxed) != 0u) break;
+    const uint hi = atomic_load_explicit(&sync[FAST_LANDED_HI], memory_order_relaxed);
+    const uint lo = atomic_load_explicit(&sync[FAST_LANDED_LO], memory_order_relaxed);
+    if (hi > x64.y || (hi == x64.y && lo >= x64.x)) break;
+    if (++polls > 2000000000u) {
+      atomic_fetch_add_explicit(&sync[GAVE_UP], 1u, memory_order_relaxed);
+      break;
+    }
+  }
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+}
 
 // Thread 0 posts exchange x (the host then sends this rank's part) and polls until the peer's part has landed.
 inline void pair_post_wait(device atomic_uint* sync, device atomic_uint* flag, uint x, uint t) {
@@ -181,6 +208,40 @@ kernel void pair_solo_sum_bf16(constant PairRows& a [[buffer(0)]], const device 
                                uint t [[thread_index_in_threadgroup]]) {
   for (uint i = t; i < a.width; i += 256) {
     out[ulong(r) * a.stride + i] = bfloat(mine[ulong(r) * a.width + i]);
+  }
+}
+
+inline float pair_bf16_lo(uint word) { return as_type<float>(word << 16); }
+inline float pair_bf16_hi(uint word) { return as_type<float>(word & 0xFFFF0000u); }
+
+// Row r: out = bf16(rank 0's bf16 part + rank 1's bf16 part) over 2 B/elem wire payloads (a.width even).
+kernel void pair_sum_bf16_wire(device atomic_uint* sync [[buffer(0)]], constant PairRows& a [[buffer(1)]],
+                               const device uint* mine [[buffer(2)]], device atomic_uint* peer [[buffer(3)]],
+                               device uint* out [[buffer(4)]],
+                               uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+  const uint hw = a.width / 2u, ow = a.stride / 2u;
+  if (atomic_load_explicit(&sync[GAVE_UP], memory_order_relaxed) != 0u) {
+    for (uint i = t; i < hw; i += 256u) out[ulong(r) * ow + i] = 0x7FC07FC0u;
+    return;
+  }
+  for (uint i = t; i < hw; i += 256u) {
+    const ulong at = ulong(r) * hw + i;
+    const uint mw = mine[at];
+    const uint pw = atomic_load_explicit(&peer[at], memory_order_relaxed);
+    const uint r0 = a.rank == 0u ? mw : pw;
+    const uint r1 = a.rank == 0u ? pw : mw;
+    const bfloat s0 = bfloat(pair_bf16_lo(r0) + pair_bf16_lo(r1));
+    const bfloat s1 = bfloat(pair_bf16_hi(r0) + pair_bf16_hi(r1));
+    out[ulong(r) * ow + i] = as_type<uint>(bfloat2(s0, s1));
+  }
+}
+
+kernel void pair_solo_sum_bf16_wire(constant PairRows& a [[buffer(0)]], const device uint* mine [[buffer(1)]],
+                                    device uint* out [[buffer(2)]], uint r [[threadgroup_position_in_grid]],
+                                    uint t [[thread_index_in_threadgroup]]) {
+  const uint hw = a.width / 2u, ow = a.stride / 2u;
+  for (uint i = t; i < hw; i += 256u) {
+    out[ulong(r) * ow + i] = mine[ulong(r) * hw + i];
   }
 }
 

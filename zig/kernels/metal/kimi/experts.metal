@@ -431,3 +431,60 @@ kernel void k3_situ_mul(device const bfloat* gu [[buffer(0)]], device bfloat* ac
     z[ulong(r) * a.z_cols + col] = 0.0f;
   }
 }
+
+struct SituRotateArgs {
+  uint rows, halves, check_where, z_blocks;
+  uint fixed_scale, per_row_scale;
+  float beta, lin;
+};
+
+// Exact unnormalized 128-wide Sylvester FWHT matching tf_exlr8_fwht bit-for-bit.
+inline void k3_fwht(thread float (&v)[4], uint lane) {
+  for (ushort d = 1; d < 32; d <<= 1) {
+    for (uint q = 0; q < 4; ++q) {
+      const float other = simd_shuffle_xor(v[q], d);
+      v[q] = (lane & d) ? other - v[q] : v[q] + other;
+    }
+  }
+  const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
+  v[0] = a0 + a2;
+  v[1] = a1 + a3;
+  v[2] = a0 - a2;
+  v[3] = a1 - a3;
+}
+
+// Fused SiTU(beta, lin) + bf16 round + per-channel fp16 suh scale + 128-wide register FWHT into rot_act [rows, halves*128].
+// Skips remote pairs (where[p] == NOWHERE) on TP=2 while zeroing z [p, z_blocks*128], eliminating act_buf/sh_act round-trips.
+kernel void k3_situ_rotate(device const bfloat* gu [[buffer(0)]], const device half* halves [[buffer(1)]],
+                           const device uint* suh [[buffer(2)]], const device uint* where [[buffer(3)]],
+                           device float* rot_act [[buffer(4)]], device float* z [[buffer(5)]],
+                           constant SituRotateArgs& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint block = tg.x * 8u + sg, p = tg.y;
+  if (p >= a.rows) return;
+  const bool inactive = (a.check_where != 0u) && (where[p] == NOWHERE);
+  if (inactive) {
+    if (block < a.z_blocks) {
+      const ulong z_base = ulong(p) * (ulong(a.z_blocks) * 128ul) + ulong(block) * 128ul;
+      for (uint q = 0; q < 4u; ++q) z[z_base + lane + 32u * q] = 0.0f;
+    }
+    return;
+  }
+  if (block >= a.halves) return;
+  const uint N = a.halves * 128u;
+  const uint scale_off = a.per_row_scale != 0u ? suh[p] : a.fixed_scale;
+  const ulong gu_row = ulong(p) * (2ul * ulong(N));
+  const uint base = block * 128u;
+  float v[4];
+  for (uint q = 0; q < 4u; ++q) {
+    const uint c = base + lane + 32u * q;
+    const float g = float(gu[gu_row + c]);
+    const float u = float(gu[gu_row + N + c]);
+    float x = float(bfloat(k3_situ(g, u, a.beta, a.lin)));
+    if (scale_off != 0xFFFFFFFFu) x *= float(halves[scale_off + c]);
+    v[q] = x;
+  }
+  k3_fwht(v, lane);
+  const ulong r_base = ulong(p) * ulong(N) + base;
+  for (uint q = 0; q < 4u; ++q) rot_act[r_base + lane + 32u * q] = v[q];
+}
