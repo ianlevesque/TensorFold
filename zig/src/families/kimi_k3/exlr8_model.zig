@@ -190,7 +190,9 @@ pub const Exlr8Runtime = struct {
         const info = @typeInfo(Exlr8Runtime).@"struct";
         inline for (info.field_names, info.field_types) |f, T| if (T == mtl.Buffer) try out.append(gpa, @field(rt, f));
         try out.append(gpa, rt.pipes.pmcgx_lut);
+        try out.append(gpa, rt.pipes.pmul1x_lut);
         try out.append(gpa, rt.prompt_pipes.pmcgx_lut);
+        try out.append(gpa, rt.prompt_pipes.pmul1x_lut);
     }
 
     pub fn deinit(rt: *Exlr8Runtime) void {

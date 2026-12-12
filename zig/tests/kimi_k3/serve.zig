@@ -577,6 +577,13 @@ pub fn main(init: std.process.Init) !void {
             if (lut_v0 != 0 or lut_v1 != 0) non_zero += 1;
         }
         try std.testing.expect(non_zero >= 6);
+        try std.testing.expectEqual(@as(usize, 1048576 * 4), op_pipes.pmul1x_lut.length());
+        const pmul_i16 = op_pipes.pmul1x_lut.slice(i16, 1048576 * 2);
+        for ([_]usize{ 0, 1, 7, 1023, 65535, 524287, 1048575 }) |st_idx| {
+            const q0 = pmul_i16[2 * st_idx];
+            const q1 = pmul_i16[2 * st_idx + 1];
+            try std.testing.expect(q0 >= -510 and q0 <= 510 and q1 >= -510 and q1 <= 510);
+        }
 
         // Bit-exactness check: k3_situ_rotate vs k3_situ_mul + tf_exlr8_rotate across 16 pairs (8 active, 8 NOWHERE) x 3072 cols
         const pairs_n: u32 = 16;

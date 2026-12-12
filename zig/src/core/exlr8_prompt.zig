@@ -16,6 +16,7 @@ pub const Pipelines = struct {
     nax64: mtl.Pipeline,
     dense: mtl.Pipeline,
     pmcgx_lut: mtl.Buffer,
+    pmul1x_lut: mtl.Buffer,
 
     fn library(gpa: std.mem.Allocator, device: mtl.Device, parts: []const []const u8) !mtl.Library {
         const joined = try std.mem.concat(gpa, u8, parts);
@@ -43,10 +44,13 @@ pub const Pipelines = struct {
         if (p.simdWidth() != 32 or p.maxThreads() < 256 or nax.simdWidth() != 32 or nax.maxThreads() < 256 or nax64.simdWidth() != 32 or nax64.maxThreads() < 256 or d.maxThreads() < 64)
             return error.UnsupportedExlr8Pipeline;
         const pmcgx_lut = try op.initPmcgxLut(device, lt);
-        return .{ .prompt = p, .nax = nax, .nax64 = nax64, .dense = d, .pmcgx_lut = pmcgx_lut };
+        errdefer pmcgx_lut.deinit();
+        const pmul1x_lut = try op.initPmul1xLut(device, lt);
+        return .{ .prompt = p, .nax = nax, .nax64 = nax64, .dense = d, .pmcgx_lut = pmcgx_lut, .pmul1x_lut = pmul1x_lut };
     }
 
     pub fn deinit(p: *Pipelines) void {
+        p.pmul1x_lut.deinit();
         p.pmcgx_lut.deinit();
         p.prompt.deinit();
         p.nax.deinit();
@@ -85,7 +89,7 @@ pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Table
     e.dispatchGroups(.{ .width = t.count, .height = if (members == null) tiles(rows) else 1 }, .{ .width = 256 });
 }
 
-/// `encode` on NAX Tensor Units (including EXLR8 v4 pmcgx E4M3 `0x10200u`).
+/// `encode` on NAX Tensor Units (including EXLR8 v4 pmcgx E4M3 `0x10200u` and pmul1x-f16 `0x10700u`).
 pub fn encodeNax(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, rows: usize, x_stride: usize, y_stride: usize, y_f32: bool, members: ?op.Ref) !void {
     if (t.count == 0 or rows == 0 or t.jobs.length() < t.jobs_off + t.count * @sizeOf(job.Job)) return error.InvalidExlr8Jobs;
     if (members == null and rows >= 48) {
@@ -98,11 +102,14 @@ pub fn encodeNax(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Ta
         e.setBuffer(t.jobs, t.jobs_off, 5);
         e.setValue(job.Rows{ .rows = @intCast(rows), .x_stride = @intCast(x_stride), .y_stride = @intCast(y_stride), .y_f32 = @intFromBool(y_f32) }, 6);
         e.setBuffer(y.buf, y.off, 7);
+        e.setBuffer(p.pmcgx_lut, 0, 8);
+        e.setBuffer(p.pmul1x_lut, 0, 9);
         e.dispatchGroups(.{ .width = t.count, .height = (rows + 63) / 64 }, .{ .width = 256 });
         return;
     }
     bindPipe(p.nax, e, x, t, y, rows, x_stride, y_stride, y_f32, members);
     e.setBuffer(p.pmcgx_lut, 0, 9);
+    e.setBuffer(p.pmul1x_lut, 0, 10);
     e.dispatchGroups(.{ .width = t.count, .height = if (members == null) tiles(rows) else 1 }, .{ .width = 256 });
 }
 
@@ -116,6 +123,7 @@ pub fn encodeIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: 
 pub fn encodeNaxIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, x_stride: usize, y_stride: usize, y_f32: bool, members: op.Ref, args: op.Ref) void {
     bindPipe(p.nax, e, x, t, y, job_rows, x_stride, y_stride, y_f32, members);
     e.setBuffer(p.pmcgx_lut, 0, 9);
+    e.setBuffer(p.pmul1x_lut, 0, 10);
     e.dispatchIndirect(args.buf, args.off, .{ .width = 256 });
 }
 

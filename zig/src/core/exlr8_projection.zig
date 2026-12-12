@@ -34,8 +34,8 @@ pub const Tables = struct {
 
 pub const pmcgx_states: usize = 1 << 20;
 
-pub fn initPmcgxLut(device: mtl.Device, lib: mtl.Library) !mtl.Buffer {
-    const init_pipe = try mtl.Pipeline.init(device, lib, "tf_exlr8_init_pmcgx_lut", false);
+pub fn initStateLut(device: mtl.Device, lib: mtl.Library, name: []const u8) !mtl.Buffer {
+    const init_pipe = try mtl.Pipeline.init(device, lib, name, false);
     defer init_pipe.deinit();
     const lut = try device.buffer(pmcgx_states * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
     errdefer lut.deinit();
@@ -53,6 +53,14 @@ pub fn initPmcgxLut(device: mtl.Device, lib: mtl.Library) !mtl.Buffer {
     return lut;
 }
 
+pub fn initPmcgxLut(device: mtl.Device, lib: mtl.Library) !mtl.Buffer {
+    return initStateLut(device, lib, "tf_exlr8_init_pmcgx_lut");
+}
+
+pub fn initPmul1xLut(device: mtl.Device, lib: mtl.Library) !mtl.Buffer {
+    return initStateLut(device, lib, "tf_exlr8_init_pmul1x_lut");
+}
+
 pub const Pipelines = struct {
     rotate: mtl.Pipeline,
     project: [capacities.len]mtl.Pipeline,
@@ -63,6 +71,7 @@ pub const Pipelines = struct {
     weights: mtl.Pipeline,
     tile_codes: mtl.Pipeline,
     pmcgx_lut: mtl.Buffer,
+    pmul1x_lut: mtl.Buffer,
 
     pub fn load(device: mtl.Device) !Pipelines {
         const pool = mtl.objc.Pool.push();
@@ -97,7 +106,9 @@ pub const Pipelines = struct {
         const tile_codes = try mtl.Pipeline.init(device, lib, "tf_exlr8_tile_codes", false);
         errdefer tile_codes.deinit();
         const pmcgx_lut = try initPmcgxLut(device, lib);
-        return .{ .rotate = rotate, .project = project, .split = split, .split_fits = split_fits, .combine = combine, .weights = weights, .tile_codes = tile_codes, .pmcgx_lut = pmcgx_lut };
+        errdefer pmcgx_lut.deinit();
+        const pmul1x_lut = try initPmul1xLut(device, lib);
+        return .{ .rotate = rotate, .project = project, .split = split, .split_fits = split_fits, .combine = combine, .weights = weights, .tile_codes = tile_codes, .pmcgx_lut = pmcgx_lut, .pmul1x_lut = pmul1x_lut };
     }
 
     /// The split kernel for `rows` over `sets` sets when it exists and fits this GPU, else null (one set).
@@ -107,6 +118,7 @@ pub const Pipelines = struct {
     }
 
     pub fn deinit(p: *Pipelines) void {
+        p.pmul1x_lut.deinit();
         p.pmcgx_lut.deinit();
         p.rotate.deinit();
         for (p.project) |q| q.deinit();
@@ -161,6 +173,7 @@ pub fn encodeProject(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, t: Tabl
     const m = members orelse Ref{ .buf = t.jobs };
     e.setBuffer(m.buf, m.off, 8);
     e.setBuffer(p.pmcgx_lut, 0, 9);
+    e.setBuffer(p.pmul1x_lut, 0, 10);
     const height = if (batched) (rows + max_rows - 1) / max_rows else 1;
     e.dispatchGroups(.{ .width = t.count, .height = height }, .{ .width = if (split != null) 256 * sets else 256 });
 }
@@ -182,6 +195,7 @@ pub fn encodeProjectIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref,
     e.setBuffer(y.buf, y.off, 7);
     e.setBuffer(members.buf, members.off, 8);
     e.setBuffer(p.pmcgx_lut, 0, 9);
+    e.setBuffer(p.pmul1x_lut, 0, 10);
     e.dispatchIndirect(args.buf, args.off, .{ .width = if (split != null) 256 * sets else 256 });
 }
 
