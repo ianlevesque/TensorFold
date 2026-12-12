@@ -12,6 +12,7 @@ const snapshot = @import("snapshot.zig");
 const follow = @import("follow.zig");
 const Kernels = @import("kernels.zig").Kernels;
 pub const gpu_rows: u32 = 256;
+pub const exlr8_gpu_rows: u32 = 1024;
 pub const window: u32 = 16;
 pub const Slot = struct { stream: ?*lanes.Stream = null, first: usize = 0, verified: usize = 0, start: u32 = 0 };
 
@@ -52,7 +53,8 @@ pub const Metal = struct {
         for (layers, 0..) |*li, i| li.* = @intCast(i);
         var state = try State.init(a, device, c, .{ .slots = streams, .log_rows = window, .max_ctx = capacity }, layers, local_heads);
         errdefer state.deinit();
-        var scratch = try round.Scratch.initWithCtx(device, &c, gpu_rows, capacity);
+        const rows_max: u32 = if (graph.exlr8_rt != null) exlr8_gpu_rows else gpu_rows;
+        var scratch = try round.Scratch.initWithCtx(device, &c, rows_max, capacity);
         errdefer scratch.deinit();
         const slots = try a.alloc(Slot, streams);
         errdefer a.free(slots);
@@ -128,7 +130,7 @@ pub const Metal = struct {
     }
 
     pub fn facts(m: *const Metal) lanes.Model {
-        return .{ .exact_width = window, .hidden_rows = true, .batch_rows = gpu_rows, .max_streams = @intCast(m.slots.len), .streams_exact = true, .copy_drafts = true };
+        return .{ .exact_width = window, .hidden_rows = true, .batch_rows = m.scratch.rows_max, .max_streams = @intCast(m.slots.len), .streams_exact = true, .copy_drafts = true };
     }
 
     pub fn backend(m: *Metal) be.Backend {
@@ -232,7 +234,8 @@ pub const Metal = struct {
             return error.Cancelled;
         }
         if (pos == s.prompt_len) return true;
-        var end = @min(s.prompt_len, pos + @min(gpu_rows, if (max_rows == 0) gpu_rows else max_rows));
+        const lim = m.scratch.rows_max;
+        var end = @min(s.prompt_len, pos + @min(lim, if (max_rows == 0) lim else max_rows));
         for (s.chunks) |cut| if (cut > pos) {
             end = @min(end, cut);
             break;
@@ -306,11 +309,11 @@ pub const Metal = struct {
         const m = self(ptr);
         if (windows.len != out.len or windows.len > m.slots.len) return error.KimiWindow;
         var segments: [8]round.Segment = undefined;
-        var ids: [gpu_rows]u32 = undefined;
+        var ids: [exlr8_gpu_rows]u32 = undefined;
         var total: usize = 0;
         for (windows, out, 0..) |w, o, i| {
             const n = w.rows();
-            if (n > window or total + n > gpu_rows or w.parents != null or w.held != 0 or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n) return error.KimiWindow;
+            if (n > window or total + n > m.scratch.rows_max or w.parents != null or w.held != 0 or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n) return error.KimiWindow;
             const slot = try m.find(w.stream);
             for (segments[0..i]) |s| if (s.slot == slot) return error.KimiWindow;
             for (w.positions, 0..) |p, row| if (p != @as(u64, m.state.streams[slot].pos) + row + 1) return error.KimiPosition;

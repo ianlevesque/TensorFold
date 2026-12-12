@@ -20,7 +20,7 @@ const Proj = ex.experts.Proj;
 
 pub const max_sub_rows: u32 = 1;
 pub const small_max_experts: u32 = 1024;
-pub const nax_max_tiles: u32 = 1024;
+pub const nax_max_tiles: u32 = 4096;
 pub const small_gu_cap: u32 = small_max_experts * 48; // 24 gate + 24 up jobs per 1..4-row tail expert
 pub const small_down_cap: u32 = small_max_experts * 28; // 28 output-block jobs per 1..4-row tail expert
 pub const nax_gu_cap: u32 = nax_max_tiles * 48; // 24 gate + 24 up jobs per 5..32-row NAX tile

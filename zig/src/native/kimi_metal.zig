@@ -166,7 +166,8 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const local_heads: u32 = (c.kda_heads + tp_guess - 1) / tp_guess;
     const ram = mtl.ResidencySet.totalRam() orelse return error.KimiUnknownMemoryBudget;
     const limit = ram / 100 * mtl.ResidencySet.share_percent;
-    const fixed = 4 * GiB + family.snapshot.boundWithHeads(&c, local_heads, @intCast(capacity), family.backend.window) * streams;
+    const fill_rows: u32 = if (is_exlr8) family.backend.exlr8_gpu_rows else family.backend.gpu_rows;
+    const fixed = (if (is_exlr8) @as(u64, 6) else 4) * GiB + family.snapshot.boundWithHeads(&c, local_heads, @intCast(capacity), family.backend.window) * streams;
 
     if (is_exlr8) {
         const ex_w = family.exlr8_model.exlr8WeightBytes(c, tp_guess);
@@ -187,8 +188,8 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const working_limit = @min(limit, gpu.device.maxWorkingSet());
     h.limit = working_limit;
 
-    // Pair exchange slot: max(256 * (3584 + 7168) * 4, 256 * 81920 * 2) = ~40 MiB.
-    const slot_bytes: usize = @max(@as(usize, family.backend.gpu_rows) * (c.latent + c.hidden) * 4, @as(usize, family.backend.gpu_rows) * ((c.vocab + 1) / 2) * 2);
+    // Pair exchange slot: max(fill_rows * (3584 + 7168) * 4, fill_rows * 81920 * 2).
+    const slot_bytes: usize = @max(@as(usize, fill_rows) * (c.latent + c.hidden) * 4, @as(usize, fill_rows) * ((c.vocab + 1) / 2) * 2);
     if (o.speed_up) |sp_path| {
         h.pair = try Pair.init(gpa, io, gpu.device, sp_path, slot_bytes);
     }
@@ -204,7 +205,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         const ex_w = family.exlr8_model.exlr8WeightBytes(c, tp);
         const rank_cache: u64 = if (rank == 0) cache else 0;
         try budget(a, ex_w.dense_prepared + ex_w.experts_mapped + fixed + rank_cache, working_limit, problem);
-        h.graph = try family.graph.Graph.loadExlr8(gpa, io, gpu.device, gpu.queue, &gpu.k, c, plan, o.dir, family.backend.gpu_rows);
+        h.graph = try family.graph.Graph.loadExlr8(gpa, io, gpu.device, gpu.queue, &gpu.k, c, plan, o.dir, fill_rows);
     } else {
         if (tp != 1) return error.UnsupportedKimiShardsTp;
         const weight = try family.graph.weightBytes(gpa, c);
@@ -241,7 +242,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .name = if (c.dsa != null) "kimi_k31" else "kimi_k3",
         .lanes = streams,
         .context_window = @intCast(capacity),
-        .prefill_step = 256,
+        .prefill_step = fill_rows,
         .structures = true,
         .thinking_budget = false,
         .reasoning = true,
