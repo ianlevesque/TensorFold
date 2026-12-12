@@ -1,5 +1,8 @@
-// dense.metal's bits for many rows on simdgroup MMA: a threadgroup runs one slice's chain (8 fmas an MMA, k order).
+// dense.metal's bits for many rows on simdgroup MMA + M5 NAX Tensor Unit prefill GEMM/GLU (rows >= 32).
 #include "kimi_common.h"
+#if __METAL_VERSION__ >= 400
+#include "../nax.h"
+#endif
 
 // ls: K slices in each weight and X row (8 for a whole row); slice0: the first slice this launch computes.
 struct RowsArgs {
@@ -14,20 +17,26 @@ inline uint2 k3_frag_at(uint lane) {
   return uint2((lane >> 4) * 4 + ((lane & 7) >> 1), ((lane >> 3) & 1) * 4 + (lane & 1) * 2);
 }
 
-// Blocks 4q..4q+3 of slice s: 64 weight rows (gate then up for a GLU) and 32 X rows, zero past the round's rows.
+// Blocks 4q..4q+3 of slice s: 64 weight rows (gate then up for a GLU) and 32 X rows, zero past the round's rows/K/N.
 inline void k3_slice_stage(threadgroup bfloat* ws, threadgroup bfloat* xs, device const bfloat* W0,
                            device const bfloat* W1, device const bfloat* X, constant RowsArgs& a, uint n0, uint r0,
                            uint s, uint q, uint tid) {
-  const uint ks = a.K / a.ls;
+  const uint ks = a.K / a.ls, blocks_s = ks / 8;
   for (uint i = tid; i < 64 * 4; i += 128) {
     const uint row = i / 4, b = i % 4, t = 4 * q + b;
-    device const bfloat* w = W1 == nullptr ? W0 + (n0 + row) * a.w_stride : (row < 32 ? W0 + (n0 + row) * a.w_stride : W1 + (n0 + row - 32) * a.w_stride);
-    const device uint2* src = (const device uint2*)(w + (a.ls * t + s) * 8);
-    *(threadgroup uint4*)(ws + row * LD + 8 * b) = uint4(src[0], src[1]);
+    const uint wrow = (W1 == nullptr || row < 32) ? (n0 + row) : (n0 + row - 32);
+    if (wrow < a.N && t < blocks_s) {
+      device const bfloat* w = (W1 == nullptr || row < 32) ? (W0 + ulong(wrow) * a.w_stride)
+                                                           : (W1 + ulong(wrow) * a.w_stride);
+      const device uint2* src = (const device uint2*)(w + (a.ls * t + s) * 8);
+      *(threadgroup uint4*)(ws + row * LD + 8 * b) = uint4(src[0], src[1]);
+    } else {
+      *(threadgroup uint4*)(ws + row * LD + 8 * b) = uint4(0);
+    }
   }
   const uint row = tid / 4, b = tid % 4, t = 4 * q + b;
   uint4 xv = uint4(0);
-  if (r0 + row < a.rows) xv = *(device const uint4*)(X + (r0 + row) * a.x_stride + s * ks + 8 * t);
+  if (r0 + row < a.rows && t < blocks_s) xv = *(device const uint4*)(X + ulong(r0 + row) * a.x_stride + s * ks + 8 * t);
   *(threadgroup uint4*)(xs + row * LD + 8 * b) = xv;
 }
 
@@ -43,12 +52,13 @@ kernel void k3_slice_mma(device const bfloat* X [[buffer(0)]], device const bflo
   simdgroup_float8x8 acc[4][2];
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
-  const uint steps = a.K / a.ls / 32;
+  const uint ks = a.K / a.ls, steps = (ks + 31) / 32;
   k3_slice_stage(ws[0], xs[0], W0, w1, X, a, n0, r0, s, 0, tid);
   for (uint q = 0; q < steps; ++q) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (q + 1 < steps) k3_slice_stage(ws[(q + 1) & 1], xs[(q + 1) & 1], W0, w1, X, a, n0, r0, s, q + 1, tid);
-    for (uint kk = 0; kk < 4; ++kk) {
+    const uint kk_end = min(4u, ks / 8 - 4 * q);
+    for (uint kk = 0; kk < kk_end; ++kk) {
       simdgroup_bfloat8x8 wa[4], xb[2];
       for (int i = 0; i < 4; ++i) simdgroup_load(wa[i], ws[q & 1] + (32 * sn + 8 * i) * LD + 8 * kk, LD);
       for (int j = 0; j < 2; ++j) simdgroup_load(xb[j], xs[q & 1] + (16 * sr + 8 * j) * LD + 8 * kk, LD, ulong2(0, 0), true);
@@ -61,7 +71,9 @@ kernel void k3_slice_mma(device const bfloat* X [[buffer(0)]], device const bflo
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j < 2; ++j) {
       const uint wr = 32 * sn + 8 * i + at.x, r = r0 + 16 * sr + 8 * j + at.y;
-      const uint col = glu ? (wr < 32 ? n0 + wr : a.N + n0 + wr - 32) : n0 + wr;
+      const uint local_n = glu ? (wr < 32 ? n0 + wr : n0 + wr - 32) : (n0 + wr);
+      if (local_n >= a.N) continue;
+      const uint col = glu ? (wr < 32 ? local_n : a.N + local_n) : local_n;
       const auto e = acc[i][j].thread_elements();
       for (uint d = 0; d < 2; ++d)
         if (r + d < a.rows) P[(tg.x * a.rows + r + d) * width + col] = e[d];
@@ -96,167 +108,159 @@ template [[host_name("k3_slice_out_bf16")]] kernel void k3_slice_out<bfloat>(dev
 template [[host_name("k3_slice_out_f32")]] kernel void k3_slice_out<float>(device const float*, device float*,
     constant RowsArgs&, constant uint&, uint2);
 
-// Single-pass 8-simdgroup coalesced MMA (K % 64 == 0, N % 32 == 0): sg 0..7 run slices 0..7 in 128B-coalesced W loads,
-// then fold the exact ((c0+c1)+(c2+c3))+((c4+c5)+(c6+c7)) tree in threadgroup SRAM with 0 B of P[8] DRAM traffic.
-constant constexpr uint CLD = 24;
+#if __METAL_VERSION__ >= 400
+// M5 NAX Tensor Unit Dense BF16 GEMM (BM=64, BN=128, BK=64; K % 64 == 0) over slice-interleaved W [N, K]:
+// W[n, 64t .. 64t+63] is already 128B-contiguous in DRAM; xs[64, 68] stages the 8 X slices once per 128 weight cols.
+constant constexpr uint NAX_XLD = 68;
 
 template <typename OutT>
-kernel void k3_coalesced_rows(device const bfloat* X [[buffer(0)]], device const bfloat* W [[buffer(1)]],
-                              device OutT* Y [[buffer(2)]], constant RowsArgs& a [[buffer(3)]],
-                              uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  alignas(16) threadgroup uchar tg_raw[24576];
-  threadgroup bfloat* ws_all = reinterpret_cast<threadgroup bfloat*>(tg_raw);
-  threadgroup bfloat* xs_all = ws_all + 8 * 32 * CLD;
-  threadgroup float* ps = reinterpret_cast<threadgroup float*>(tg_raw);
-
-  const uint n0 = tg.x * 32, r0 = tg.y * 32;
+kernel void k3_nax_rows(device const bfloat* X [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                        device OutT* Y [[buffer(2)]], constant RowsArgs& a [[buffer(3)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup uchar tg_raw[17408];
+  threadgroup bfloat* xs = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+  const uint n0 = tg.x * 128u, r0 = tg.y * 64u;
   if (n0 >= a.N || r0 >= a.rows) return;
-  const uint ks = a.K / 8, steps_t = ks / 8;
-  const uint ld_row = tid / 8, ld_s = tid % 8;
+  const uint sg_m = sg / 4u, sg_n = sg % 4u;
+  const uint col0 = n0 + 32u * sg_n, row0 = r0 + 32u * sg_m;
+  const uint ks = a.K / 8u, steps_t = a.K / 64u;
+  const short2 home = tfp::frag_home(ushort(lane));
 
-  simdgroup_float8x8 acc[4][4];
-  for (int i = 0; i < 4; ++i)
-    for (int j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+  tfp::frag<float> acc[2][2] = {
+      {tfp::frag<float>(0.0f), tfp::frag<float>(0.0f)},
+      {tfp::frag<float>(0.0f), tfp::frag<float>(0.0f)},
+  };
+  const bool active_sg = (col0 < a.N) && (row0 < a.rows);
+  const bool full_n = (col0 + 32u <= a.N);
 
-  for (uint t0 = 0; t0 < steps_t; t0 += 2) {
-    const bool has_t1 = (t0 + 1) < steps_t;
-    device const bfloat* wr = W + ulong(n0 + ld_row) * a.w_stride;
-    threadgroup bfloat* wd = ws_all + (ld_s * 32 + ld_row) * CLD;
-    *(threadgroup uint4*)wd = *(device const uint4*)(wr + (8 * t0 + ld_s) * 8);
-    if (has_t1) *(threadgroup uint4*)(wd + 8) = *(device const uint4*)(wr + (8 * (t0 + 1) + ld_s) * 8);
-
-    threadgroup bfloat* xd = xs_all + (ld_s * 32 + ld_row) * CLD;
-    if (r0 + ld_row < a.rows) {
-      device const bfloat* xr = X + ulong(r0 + ld_row) * a.x_stride + ld_s * ks + 8 * t0;
-      *(threadgroup uint4*)xd = *(device const uint4*)xr;
-      if (has_t1) *(threadgroup uint4*)(xd + 8) = *(device const uint4*)(xr + 8);
-    } else {
-      *(threadgroup uint4*)xd = uint4(0);
-      if (has_t1) *(threadgroup uint4*)(xd + 8) = uint4(0);
+  for (uint t = 0; t < steps_t; ++t) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TF_UNROLL
+    for (uint u = 0; u < 2u; ++u) {
+      const uint idx = tid + 256u * u;
+      const uint rm = idx >> 3, s = idx & 7u;
+      *(threadgroup uint4*)(xs + rm * NAX_XLD + 8u * s) =
+          (r0 + rm < a.rows) ? *(device const uint4*)(X + ulong(r0 + rm) * a.x_stride + ulong(s) * ks + 8u * t)
+                             : uint4(0u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    threadgroup const bfloat* ws_sg = ws_all + sg * 32 * CLD;
-    threadgroup const bfloat* xs_sg = xs_all + sg * 32 * CLD;
-    const uint n_kk = has_t1 ? 2u : 1u;
-    for (uint kk = 0; kk < n_kk; ++kk) {
-      simdgroup_bfloat8x8 wa[4], xb[4];
-      for (int i = 0; i < 4; ++i) simdgroup_load(wa[i], ws_sg + (8 * i) * CLD + 8 * kk, CLD);
-      for (int j = 0; j < 4; ++j) simdgroup_load(xb[j], xs_sg + (8 * j) * CLD + 8 * kk, CLD, ulong2(0, 0), true);
-      for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], wa[i], xb[j], acc[i][j]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  const uint2 at = k3_frag_at(lane);
-  for (int i_half = 0; i_half < 2; ++i_half) {
-    if (i_half == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int ii = 0; ii < 2; ++ii) {
-      const int i = 2 * i_half + ii;
-      for (int j = 0; j < 4; ++j) {
-        const uint wr_l = uint(8 * ii) + at.x, tr_l = uint(8 * j) + at.y;
-        const auto el = acc[i][j].thread_elements();
-        ps[sg * 512 + (tr_l + 0) * 16 + wr_l] = el[0];
-        ps[sg * 512 + (tr_l + 1) * 16 + wr_l] = el[1];
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint idx = tid; idx < 512; idx += 256) {
-      const uint tr_l = idx / 16, wr_l = idx % 16;
-      if (r0 + tr_l < a.rows) {
-        const float v = ((ps[0 * 512 + idx] + ps[1 * 512 + idx]) + (ps[2 * 512 + idx] + ps[3 * 512 + idx])) +
-                        ((ps[4 * 512 + idx] + ps[5 * 512 + idx]) + (ps[6 * 512 + idx] + ps[7 * 512 + idx]));
-        Y[ulong(r0 + tr_l) * a.y_stride + n0 + uint(16 * i_half) + wr_l] = OutT(v);
+    if (active_sg) {
+      const uint k_off = 64u * t;
+      TF_UNROLL
+      for (uint ks16 = 0; ks16 < 64u; ks16 += 16u) {
+        tfp::frag<bfloat> x0, x1, w0, w1;
+        tfp::frag_get_tg(x0, xs + (32u * sg_m) * NAX_XLD, int(NAX_XLD), 0, int(ks16), home);
+        tfp::frag_get_tg(x1, xs + (32u * sg_m) * NAX_XLD, int(NAX_XLD), 16, int(ks16), home);
+        if (full_n) {
+          tfp::frag_get(w0, W + ulong(col0) * a.w_stride + k_off + ks16, int(a.w_stride), 0, 0, home);
+          tfp::frag_get(w1, W + ulong(col0 + 16u) * a.w_stride + k_off + ks16, int(a.w_stride), 0, 0, home);
+        } else {
+          const int rem0 = int(a.N) - int(col0);
+          const int rem1 = int(a.N) - int(col0 + 16u);
+          tfp::frag_get_in(w0, W + ulong(col0) * a.w_stride + k_off + ks16, int(a.w_stride), 0, 0, home, rem0, 16);
+          if (rem1 > 0) {
+            tfp::frag_get_in(w1, W + ulong(col0 + 16u) * a.w_stride + k_off + ks16, int(a.w_stride), 0, 0, home, rem1, 16);
+          } else {
+            w1 = tfp::frag<bfloat>(bfloat(0.0f));
+          }
+        }
+        tfp::mma_16x32<false, true>(acc[0][0], acc[0][1], x0, w0, w1);
+        tfp::mma_16x32<false, true>(acc[1][0], acc[1][1], x1, w0, w1);
       }
     }
   }
-}
 
-template [[host_name("k3_coalesced_rows_bf16")]] kernel void k3_coalesced_rows<bfloat>(
-    device const bfloat*, device const bfloat*, device bfloat*, constant RowsArgs&, uint2, uint, uint, uint);
-template [[host_name("k3_coalesced_rows_f32")]] kernel void k3_coalesced_rows<float>(
-    device const bfloat*, device const bfloat*, device float*, constant RowsArgs&, uint2, uint, uint, uint);
-
-// Single-pass 8-simdgroup coalesced GLU (16 gate + 16 up cols x 32 rows per TG; K % 64 == 0, N % 16 == 0).
-kernel void k3_coalesced_glu(device const bfloat* X [[buffer(0)]], device const bfloat* G [[buffer(1)]],
-                             device const bfloat* U [[buffer(2)]], device bfloat* Y [[buffer(3)]],
-                             constant RowsArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-                             uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                             uint lane [[thread_index_in_simdgroup]]) {
-  alignas(16) threadgroup uchar tg_raw[24576];
-  threadgroup bfloat* ws_all = reinterpret_cast<threadgroup bfloat*>(tg_raw);
-  threadgroup bfloat* xs_all = ws_all + 8 * 32 * CLD;
-  threadgroup float* ps = reinterpret_cast<threadgroup float*>(tg_raw);
-
-  const uint n0 = tg.x * 16, r0 = tg.y * 32;
-  if (n0 >= a.N || r0 >= a.rows) return;
-  const uint ks = a.K / 8, steps_t = ks / 8;
-  const uint ld_row = tid / 8, ld_s = tid % 8;
-
-  simdgroup_float8x8 acc[4][4];
-  for (int i = 0; i < 4; ++i)
-    for (int j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
-
-  for (uint t0 = 0; t0 < steps_t; t0 += 2) {
-    const bool has_t1 = (t0 + 1) < steps_t;
-    device const bfloat* wr = ld_row < 16 ? (G + ulong(n0 + ld_row) * a.w_stride)
-                                          : (U + ulong(n0 + ld_row - 16) * a.w_stride);
-    threadgroup bfloat* wd = ws_all + (ld_s * 32 + ld_row) * CLD;
-    *(threadgroup uint4*)wd = *(device const uint4*)(wr + (8 * t0 + ld_s) * 8);
-    if (has_t1) *(threadgroup uint4*)(wd + 8) = *(device const uint4*)(wr + (8 * (t0 + 1) + ld_s) * 8);
-
-    threadgroup bfloat* xd = xs_all + (ld_s * 32 + ld_row) * CLD;
-    if (r0 + ld_row < a.rows) {
-      device const bfloat* xr = X + ulong(r0 + ld_row) * a.x_stride + ld_s * ks + 8 * t0;
-      *(threadgroup uint4*)xd = *(device const uint4*)xr;
-      if (has_t1) *(threadgroup uint4*)(xd + 8) = *(device const uint4*)(xr + 8);
-    } else {
-      *(threadgroup uint4*)xd = uint4(0);
-      if (has_t1) *(threadgroup uint4*)(xd + 8) = uint4(0);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    threadgroup const bfloat* ws_sg = ws_all + sg * 32 * CLD;
-    threadgroup const bfloat* xs_sg = xs_all + sg * 32 * CLD;
-    const uint n_kk = has_t1 ? 2u : 1u;
-    for (uint kk = 0; kk < n_kk; ++kk) {
-      simdgroup_bfloat8x8 wa[4], xb[4];
-      for (int i = 0; i < 4; ++i) simdgroup_load(wa[i], ws_sg + (8 * i) * CLD + 8 * kk, CLD);
-      for (int j = 0; j < 4; ++j) simdgroup_load(xb[j], xs_sg + (8 * j) * CLD + 8 * kk, CLD, ulong2(0, 0), true);
-      for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], wa[i], xb[j], acc[i][j]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  const uint2 at = k3_frag_at(lane);
-  float g_hold[2] = {0.0f, 0.0f};
-  for (int i_half = 0; i_half < 2; ++i_half) {
-    if (i_half == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int ii = 0; ii < 2; ++ii) {
-      const int i = 2 * i_half + ii;
-      for (int j = 0; j < 4; ++j) {
-        const uint wr_l = uint(8 * ii) + at.x, tr_l = uint(8 * j) + at.y;
-        const auto el = acc[i][j].thread_elements();
-        ps[sg * 512 + (tr_l + 0) * 16 + wr_l] = el[0];
-        ps[sg * 512 + (tr_l + 1) * 16 + wr_l] = el[1];
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint sub = 0; sub < 2; ++sub) {
-      const uint idx = tid + 256 * sub;
-      const float v = ((ps[0 * 512 + idx] + ps[1 * 512 + idx]) + (ps[2 * 512 + idx] + ps[3 * 512 + idx])) +
-                      ((ps[4 * 512 + idx] + ps[5 * 512 + idx]) + (ps[6 * 512 + idx] + ps[7 * 512 + idx]));
-      if (i_half == 0) {
-        g_hold[sub] = float(bfloat(v));
-      } else {
-        const uint tr_l = idx / 16, wr_l = idx % 16;
-        if (r0 + tr_l < a.rows) {
-          Y[ulong(r0 + tr_l) * a.y_stride + n0 + wr_l] = bfloat(k3_situ(g_hold[sub], float(bfloat(v)), a.beta, a.lin));
+  if (active_sg) {
+    TF_UNROLL
+    for (uint m = 0; m < 2u; ++m) {
+      TF_UNROLL
+      for (uint n = 0; n < 2u; ++n) {
+        const uint rt = row0 + 16u * m, ct = col0 + 16u * n;
+        if (rt < a.rows && ct < a.N) {
+          device OutT* y_ptr = Y + ulong(rt) * a.y_stride + ct;
+          if (rt + 16u <= a.rows && ct + 16u <= a.N) {
+            tfp::frag_put(acc[m][n], y_ptr, int(a.y_stride), 0, 0, home);
+          } else {
+            tfp::frag_put_in(acc[m][n], y_ptr, int(a.y_stride), 0, 0, home, int(a.rows - rt), int(a.N - ct));
+          }
         }
       }
     }
   }
 }
+
+template [[host_name("k3_nax_rows_bf16")]] kernel void k3_nax_rows<bfloat>(
+    device const bfloat*, device const bfloat*, device bfloat*, constant RowsArgs&, uint2, uint, uint, uint);
+template [[host_name("k3_nax_rows_f32")]] kernel void k3_nax_rows<float>(
+    device const bfloat*, device const bfloat*, device float*, constant RowsArgs&, uint2, uint, uint, uint);
+
+// M5 NAX Tensor Unit fused GLU + SiTU (BM=64, BN=64, BK=64; K % 64 == 0): pairs G and U in one mma_16x32 op with 0-barrier epilogue.
+kernel void k3_nax_glu(device const bfloat* X [[buffer(0)]], device const bfloat* G [[buffer(1)]],
+                       device const bfloat* U [[buffer(2)]], device bfloat* Y [[buffer(3)]],
+                       constant RowsArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup uchar tg_raw[17408];
+  threadgroup bfloat* xs = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+  const uint n0 = tg.x * 64u, r0 = tg.y * 64u;
+  if (n0 >= a.N || r0 >= a.rows) return;
+  const uint sg_m = sg / 4u, sg_n = sg % 4u;
+  const uint col0 = n0 + 16u * sg_n, row0 = r0 + 32u * sg_m;
+  const uint ks = a.K / 8u, steps_t = a.K / 64u;
+  const short2 home = tfp::frag_home(ushort(lane));
+
+  tfp::frag<float> acc_g[2] = {tfp::frag<float>(0.0f), tfp::frag<float>(0.0f)};
+  tfp::frag<float> acc_u[2] = {tfp::frag<float>(0.0f), tfp::frag<float>(0.0f)};
+  const bool active_sg = (col0 < a.N) && (row0 < a.rows);
+  const bool full_n = (col0 + 16u <= a.N);
+
+  for (uint t = 0; t < steps_t; ++t) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TF_UNROLL
+    for (uint u = 0; u < 2u; ++u) {
+      const uint idx = tid + 256u * u;
+      const uint rm = idx >> 3, s = idx & 7u;
+      *(threadgroup uint4*)(xs + rm * NAX_XLD + 8u * s) =
+          (r0 + rm < a.rows) ? *(device const uint4*)(X + ulong(r0 + rm) * a.x_stride + ulong(s) * ks + 8u * t)
+                             : uint4(0u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (active_sg) {
+      const uint k_off = 64u * t;
+      TF_UNROLL
+      for (uint ks16 = 0; ks16 < 64u; ks16 += 16u) {
+        tfp::frag<bfloat> x0, x1, g0, u0;
+        tfp::frag_get_tg(x0, xs + (32u * sg_m) * NAX_XLD, int(NAX_XLD), 0, int(ks16), home);
+        tfp::frag_get_tg(x1, xs + (32u * sg_m) * NAX_XLD, int(NAX_XLD), 16, int(ks16), home);
+        if (full_n) {
+          tfp::frag_get(g0, G + ulong(col0) * a.w_stride + k_off + ks16, int(a.w_stride), 0, 0, home);
+          tfp::frag_get(u0, U + ulong(col0) * a.w_stride + k_off + ks16, int(a.w_stride), 0, 0, home);
+        } else {
+          const int rem = int(a.N) - int(col0);
+          tfp::frag_get_in(g0, G + ulong(col0) * a.w_stride + k_off + ks16, int(a.w_stride), 0, 0, home, rem, 16);
+          tfp::frag_get_in(u0, U + ulong(col0) * a.w_stride + k_off + ks16, int(a.w_stride), 0, 0, home, rem, 16);
+        }
+        tfp::mma_16x32<false, true>(acc_g[0], acc_u[0], x0, g0, u0);
+        tfp::mma_16x32<false, true>(acc_g[1], acc_u[1], x1, g0, u0);
+      }
+    }
+  }
+
+  if (active_sg) {
+    TF_UNROLL
+    for (uint m = 0; m < 2u; ++m) {
+      TF_UNROLL
+      for (short e = 0; e < 8; ++e) {
+        const uint rr = row0 + 16u * m + uint(home.y) + uint(e >> 2) * 8u;
+        const uint cc = col0 + uint(home.x) + uint(e & 3);
+        if (rr < a.rows && cc < a.N) {
+          const float gv = float(bfloat(acc_g[m][e]));
+          const float uv = float(bfloat(acc_u[m][e]));
+          Y[ulong(rr) * a.y_stride + cc] = bfloat(k3_situ(gv, uv, a.beta, a.lin));
+        }
+      }
+    }
+  }
+}
+#endif

@@ -341,8 +341,8 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
 
   if (t < local_n) {
     const uint n = atomic_load_explicit(&e_cnt[t], memory_order_relaxed);
-    one_off[t + 1] = ushort(n == 1u ? 1u : 0u);
-    small_off[t + 1] = ushort((n >= 2u && n <= 16u) ? 1u : 0u);
+    one_off[t + 1] = ushort((n >= 1u && n <= 2u) ? 1u : 0u);
+    small_off[t + 1] = ushort((n >= 3u && n <= 16u) ? 1u : 0u);
     nax_off[t + 1] = ushort((n >= 17u && n <= 32u) ? 1u : 0u);
     wide_off[t + 1] = ushort(n >= 33u ? (n + 63u) / 64u : 0u);
   }
@@ -368,10 +368,10 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
     const uint n = atomic_load_explicit(&e_cnt[le], memory_order_relaxed);
     const uint idx = atomic_fetch_add_explicit(&e_cur[le], 1u, memory_order_relaxed);
     const uint r = p / a.topk;
-    if (n == 1u) {
-      const uint gm = uint(one_off[le]) * 2u;
-      members[gm] = (r << 16) | p;
-      members[gm + 1u] = (p << 16) | p;
+    if (n <= 2u) {
+      const uint gm = uint(one_off[le]) * 4u;
+      members[gm + idx] = (r << 16) | p;
+      members[gm + 2u + idx] = (p << 16) | p;
     } else if (n <= 16u) {
       const uint gm = a.small_m_base + uint(small_off[le]) * 32u;
       members[gm + idx] = (r << 16) | p;
@@ -398,18 +398,18 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
   if (t < local_n) {
     const uint n = atomic_load_explicit(&e_cnt[t], memory_order_relaxed);
     device const K3Exlr8ExpertDesc& d = ex[t];
-    if (n == 1u) {
+    if (n >= 1u && n <= 2u) {
       const uint o0 = uint(one_off[t]);
-      const uint gm = o0 * 2u, dm = gm + 1u;
+      const uint gm = o0 * 4u, dm = gm + 2u;
       for (uint h = 0; h < a.halves; ++h) {
         const uint c = 128u * h;
-        jobs[o0 * 2u * a.halves + 2u * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, 1u};
-        jobs[o0 * 2u * a.halves + 2u * h + 1u] = K3Exlr8Job{d.up_k[h], a.latent_blocks, d.up_base[h], d.up_block[h], d.up_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, loc + c, 0, gm, 1u};
+        jobs[o0 * 2u * a.halves + 2u * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, n};
+        jobs[o0 * 2u * a.halves + 2u * h + 1u] = K3Exlr8Job{d.up_k[h], a.latent_blocks, d.up_base[h], d.up_block[h], d.up_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, loc + c, 0, gm, n};
       }
       for (uint ob = 0; ob < a.latent_blocks; ++ob) {
-        jobs[a.one_gu_cap + o0 * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128u * ob, 1, dm, 1u};
+        jobs[a.one_gu_cap + o0 * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128u * ob, 1, dm, n};
       }
-    } else if (n >= 2u && n <= 16u) {
+    } else if (n >= 3u && n <= 16u) {
       const uint s0 = uint(small_off[t]);
       const uint gm = a.small_m_base + s0 * 32u, dm = gm + 16u;
       for (uint h = 0; h < a.halves; ++h) {
@@ -493,7 +493,7 @@ kernel void k3_situ_mul(device const bfloat* gu [[buffer(0)]], device bfloat* ac
 
 struct SituRotateArgs {
   uint rows, halves, check_where, z_blocks;
-  uint fixed_scale, per_row_scale;
+  uint fixed_scale, per_row_scale, split_gu;
   float beta, lin;
 };
 
@@ -532,16 +532,29 @@ kernel void k3_situ_rotate(device const bfloat* gu [[buffer(0)]], const device h
   if (block >= a.halves) return;
   const uint N = a.halves * 128u;
   const uint scale_off = a.per_row_scale != 0u ? suh[p] : a.fixed_scale;
-  const ulong gu_row = ulong(p) * (2ul * ulong(N));
   const uint base = block * 128u;
   float v[4];
-  for (uint q = 0; q < 4u; ++q) {
-    const uint c = base + lane + 32u * q;
-    const float g = float(gu[gu_row + c]);
-    const float u = float(gu[gu_row + N + c]);
-    float x = float(bfloat(k3_situ(g, u, a.beta, a.lin)));
-    if (scale_off != 0xFFFFFFFFu) x *= float(halves[scale_off + c]);
-    v[q] = x;
+  if (a.split_gu != 0u) {
+    device const float* gu_f = reinterpret_cast<device const float*>(gu);
+    const ulong gu_row4 = ulong(p) * (4ul * ulong(N));
+    for (uint q = 0; q < 4u; ++q) {
+      const uint c = base + lane + 32u * q;
+      const float g = float(bfloat(gu_f[gu_row4 + c] + gu_f[gu_row4 + 2u * N + c]));
+      const float u = float(bfloat(gu_f[gu_row4 + N + c] + gu_f[gu_row4 + 3u * N + c]));
+      float x = float(bfloat(k3_situ(g, u, a.beta, a.lin)));
+      if (scale_off != 0xFFFFFFFFu) x *= float(halves[scale_off + c]);
+      v[q] = x;
+    }
+  } else {
+    const ulong gu_row = ulong(p) * (2ul * ulong(N));
+    for (uint q = 0; q < 4u; ++q) {
+      const uint c = base + lane + 32u * q;
+      const float g = float(gu[gu_row + c]);
+      const float u = float(gu[gu_row + N + c]);
+      float x = float(bfloat(k3_situ(g, u, a.beta, a.lin)));
+      if (scale_off != 0xFFFFFFFFu) x *= float(halves[scale_off + c]);
+      v[q] = x;
+    }
   }
   k3_fwht(v, lane);
   const ulong r_base = ulong(p) * ulong(N) + base;

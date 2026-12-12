@@ -83,9 +83,10 @@ inline void tf_exlr8_store(device uchar* y, ulong at, float v, uint f32) {
   else reinterpret_cast<device bfloat*>(y)[at] = bfloat(v);
 }
 
-// K=0 carries generic v4; K=1 specializes pmcgx E4M3; K=5 specializes pmul1x-f16 (0x10700u) as exact [-510,510] half integers; K=2..4 keep legacy mcg.
+// K=0 carries generic v4; K=1 specializes pmcgx E4M3; K=5 specializes pmul1x-f16 (0x10700u) directly in float; K=2..4 keep legacy mcg.
 template <uint K> struct TfExlr8Weight { using Type = half; };
 template <> struct TfExlr8Weight<0> { using Type = float; };
+template <> struct TfExlr8Weight<5> { using Type = float; };
 struct TfExlr8Lane { uint i0, i1, i2, off, h; };
 inline TfExlr8Lane tf_exlr8_lane(uint tag, uint lane) {
   const uint h = tf_exlr8_v4_halves(tag), n = 4u * h, s = tf_exlr8_v4_start(tag, lane), i0 = s >> 5;
@@ -96,19 +97,20 @@ inline uint3 tf_exlr8_job_words(const device uint* tile, uint lane, TfExlr8Lane 
   if constexpr (K >= 2 && K <= 4) return tf_exlr8_words<K>(tile, lane);
   else return uint3(tile[L.i0], tile[L.i1], tile[L.i2]);
 }
-// Pure-register pmul1x-f16 integer pair in [-510, +510] (100% exact in IEEE-754 half; 0 memory traffic, 0 branches).
-inline half2 tf_e8_pmul1x_int_pair(uint st) {
+// Pure-register pmul1x-f16 exact integer pair in [-510, +510] converted directly to target type (0 half->float round-trip).
+template <typename WT = float>
+inline vec<WT, 2> tf_e8_pmul1x_int_pair(uint st) {
   const uint x = st * 0x13755EC1u;
   const uint y = st * 0xF8D9B559u;
   const uint sx = (x & 0x00FF00FFu) + ((x >> 8) & 0x00FF00FFu);
   const uint sy = (y & 0x00FF00FFu) + ((y >> 8) & 0x00FF00FFu);
   const int s0 = int((sx & 0xFFFFu) + (sy >> 16)) - 510;
   const int s1 = int((sx >> 16) + (sy & 0xFFFFu)) - 510;
-  return half2(half(s0), half(s1));
+  return vec<WT, 2>(WT(s0), WT(s1));
 }
-template <uint K>
+template <uint K, typename WT = typename TfExlr8Weight<K>::Type>
 inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L,
-                                thread typename TfExlr8Weight<K>::Type (&w)[8],
+                                thread WT (&w)[8],
                                 const device half2* pmcgx_lut = nullptr,
                                 const device short2* pmul1x_lut = nullptr) {
   (void)pmul1x_lut;
@@ -120,8 +122,8 @@ inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L,
     for (uint jj = 0; jj < 4u; ++jj) {
       const uint st = uint(bits >> (44u - jj * L.h)) & 0xFFFFFu;
       const half2 p = pmcgx_lut ? pmcgx_lut[st] : tf_e8_pmcgx_pair(st);
-      w[2u * jj] = p.x;
-      w[2u * jj + 1u] = p.y;
+      w[2u * jj] = WT(p.x);
+      w[2u * jj + 1u] = WT(p.y);
     }
   } else if constexpr (K == 5) {
     const ulong hi = (ulong(t.x) << 32) | t.y;
@@ -129,7 +131,7 @@ inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L,
     _Pragma("clang loop unroll(full)")
     for (uint jj = 0; jj < 4u; ++jj) {
       const uint st = uint(bits >> (44u - jj * L.h)) & 0xFFFFFu;
-      const half2 q = tf_e8_pmul1x_int_pair(st);
+      const vec<WT, 2> q = tf_e8_pmul1x_int_pair<WT>(st);
       w[2u * jj] = q.x;
       w[2u * jj + 1u] = q.y;
     }
@@ -165,6 +167,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
         part[0][0] = part[1][0] = 0.0f;
         const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
         const device float* xb = x_row + ib * 128;
+        _Pragma("clang loop unroll_count(4)")
         for (uint r = 0; r < 8; ++r) {
           const uint3 now = next;
           next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
@@ -215,6 +218,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
       part[0][0] = part[1][0] = 0.0f;
       const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
       const device float* xb = x_row + ib * 128;
+      _Pragma("clang loop unroll_count(4)")
       for (uint r = 0; r < 8; ++r) {
         const uint3 now = next;
         next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
@@ -239,6 +243,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
       const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
       const device float* xb0 = x_r0 + ib * 128;
       const device float* xb1 = x_r1 + ib * 128;
+      _Pragma("clang loop unroll_count(4)")
       for (uint r = 0; r < 8; ++r) {
         const uint3 now = next;
         next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);

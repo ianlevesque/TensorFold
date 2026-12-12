@@ -40,7 +40,12 @@ fn toPRef(r: Ref) core.pair.Ref {
 }
 
 fn rows(x: Ctx, e: mtl.ComputeEncoder, in: Ref, w: anytype, out: Ref, K: u32, N: u32, x_stride: u32, y_stride: u32) void {
-    x.k.rows(e, in, w.ref, out, x.sc.ref("part"), false, .{ .K = K, .N = N, .rows = x.sc.rows, .x_stride = x_stride, .y_stride = y_stride });
+    const a: kernels.RowsArgs = .{ .K = K, .N = N, .rows = x.sc.rows, .x_stride = x_stride, .y_stride = y_stride };
+    if (x.exlr8_rt != null and x.sc.rows >= 32) {
+        x.k.rowsNax(e, in, w.ref, out, x.sc.ref("part"), false, a);
+    } else {
+        x.k.rows(e, in, w.ref, out, x.sc.ref("part"), false, a);
+    }
 }
 
 fn rowsAllReduce(x: Ctx, e: *mtl.ComputeEncoder, in: Ref, w: anytype, out: Ref, K: u32, N: u32, x_stride: u32, y_stride: u32) void {
@@ -49,7 +54,12 @@ fn rowsAllReduce(x: Ctx, e: *mtl.ComputeEncoder, in: Ref, w: anytype, out: Ref, 
         return;
     }
     const p = x.pair.?;
-    x.k.rows(e.*, in, w.ref, toKRef(p.part()), x.sc.ref("part"), false, .{ .K = K, .N = N, .rows = x.sc.rows, .x_stride = x_stride, .y_stride = N });
+    const a: kernels.RowsArgs = .{ .K = K, .N = N, .rows = x.sc.rows, .x_stride = x_stride, .y_stride = N };
+    if (x.exlr8_rt != null and x.sc.rows >= 32) {
+        x.k.rowsNax(e.*, in, w.ref, toKRef(p.part()), x.sc.ref("part"), false, a);
+    } else {
+        x.k.rows(e.*, in, w.ref, toKRef(p.part()), x.sc.ref("part"), false, a);
+    }
     p.sumBf16Wire(e, toPRef(out), x.sc.rows, N, y_stride);
 }
 
@@ -168,7 +178,12 @@ pub fn dense(x: Ctx, e: *mtl.ComputeEncoder, w: *const weights.Dense) void {
     const sc = x.sc;
     const dc = x.plan.denseCols(c);
     const dn = dc.hi - dc.lo;
-    x.k.glu(e.*, sc.ref("xin"), w.gate.ref, w.up.ref, sc.ref("dact"), sc.ref("part"), .{ .K = c.hidden, .N = dn, .rows = sc.rows, .x_stride = c.hidden, .y_stride = dn, .beta = c.situ_beta, .lin = c.situ_linear });
+    const ga: kernels.RowsArgs = .{ .K = c.hidden, .N = dn, .rows = sc.rows, .x_stride = c.hidden, .y_stride = dn, .beta = c.situ_beta, .lin = c.situ_linear };
+    if (x.exlr8_rt != null and sc.rows >= 32) {
+        x.k.gluNax(e.*, sc.ref("xin"), w.gate.ref, w.up.ref, sc.ref("dact"), sc.ref("part"), ga);
+    } else {
+        x.k.glu(e.*, sc.ref("xin"), w.gate.ref, w.up.ref, sc.ref("dact"), sc.ref("part"), ga);
+    }
     rowsAllReduce(x, e, sc.ref("dact"), w.down, sc.ref("delta"), dn, c.hidden, dn, c.hidden);
 }
 
@@ -178,7 +193,12 @@ pub fn moe(x: Ctx, e: *mtl.ComputeEncoder, w: *const weights.Moe) !void {
     const H = c.hidden;
     const sc = x.sc;
     const xin = sc.ref("xin");
-    x.k.rows(e.*, xin, w.router.ref, sc.ref("rlogits"), sc.ref("part"), true, .{ .K = H, .N = c.experts, .rows = sc.rows, .x_stride = H, .y_stride = c.experts });
+    const ra: kernels.RowsArgs = .{ .K = H, .N = c.experts, .rows = sc.rows, .x_stride = H, .y_stride = c.experts };
+    if (x.exlr8_rt != null and sc.rows >= 32) {
+        x.k.rowsNax(e.*, xin, w.router.ref, sc.ref("rlogits"), sc.ref("part"), true, ra);
+    } else {
+        x.k.rows(e.*, xin, w.router.ref, sc.ref("rlogits"), sc.ref("part"), true, ra);
+    }
     x.k.routeTopk(e.*, sc.ref("rlogits"), w.bias.ref, sc.ref("tids"), sc.ref("tw"), sc.rows, .{ .experts = c.experts, .topk = c.topk });
     rows(x, e.*, xin, w.down, sc.ref("lat"), H, c.latent, H, c.latent);
 
@@ -227,10 +247,20 @@ pub fn head(x: Ctx, e: *mtl.ComputeEncoder, h: *const weights.Head, layers: u32)
     const xin_ref = sc.ref("xin").at(@as(usize, r0) * c.hidden * 2);
     const logits_ref = sc.ref("logits").at(@as(usize, r0) * c.vocab * 2);
     if (x.isSolo()) {
-        x.k.rows(e.*, xin_ref, h.lm_head.ref, logits_ref, sc.ref("part"), false, .{ .K = c.hidden, .N = vn, .rows = rn, .x_stride = c.hidden, .y_stride = c.vocab });
+        const ha: kernels.RowsArgs = .{ .K = c.hidden, .N = vn, .rows = rn, .x_stride = c.hidden, .y_stride = c.vocab };
+        if (x.exlr8_rt != null and rn >= 32) {
+            x.k.rowsNax(e.*, xin_ref, h.lm_head.ref, logits_ref, sc.ref("part"), false, ha);
+        } else {
+            x.k.rows(e.*, xin_ref, h.lm_head.ref, logits_ref, sc.ref("part"), false, ha);
+        }
     } else {
         const p = x.pair.?;
-        x.k.rows(e.*, xin_ref, h.lm_head.ref, toKRef(p.part()), sc.ref("part"), false, .{ .K = c.hidden, .N = vn, .rows = rn, .x_stride = c.hidden, .y_stride = vn });
+        const ha: kernels.RowsArgs = .{ .K = c.hidden, .N = vn, .rows = rn, .x_stride = c.hidden, .y_stride = vn };
+        if (x.exlr8_rt != null and rn >= 32) {
+            x.k.rowsNax(e.*, xin_ref, h.lm_head.ref, toKRef(p.part()), sc.ref("part"), false, ha);
+        } else {
+            x.k.rows(e.*, xin_ref, h.lm_head.ref, toKRef(p.part()), sc.ref("part"), false, ha);
+        }
         p.gatherBf16(e, toPRef(logits_ref), rn, vn, c.vocab);
     }
 }

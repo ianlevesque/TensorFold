@@ -69,6 +69,7 @@ pub const SituRotateArgs = extern struct {
     z_blocks: u32,
     fixed_scale: u32 = 0xFFFFFFFF,
     per_row_scale: u32 = 0,
+    split_gu: u32 = 0,
     beta: f32,
     lin: f32,
 };
@@ -90,7 +91,7 @@ pub const fill_e8: u32 = 3;
 
 /// Rows a pass of the scalar row kernels; from `mma_rows` rows the MMA kernels give the same bits faster.
 const row_blocks = [_]u32{ 1, 2, 4, 8 };
-pub const mma_rows: u32 = 4;
+pub const mma_rows: u32 = 32;
 
 /// Floats in the MMA path's slice scratch for `rows` rows.
 pub fn partFloats(rows: u32) usize {
@@ -109,9 +110,9 @@ pub const Kernels = struct {
     slice_mma: mtl.Pipeline,
     slice_out_bf16: mtl.Pipeline,
     slice_out_f32: mtl.Pipeline,
-    coalesced_rows_bf16: mtl.Pipeline,
-    coalesced_rows_f32: mtl.Pipeline,
-    coalesced_glu: mtl.Pipeline,
+    nax_rows_bf16: ?mtl.Pipeline,
+    nax_rows_f32: ?mtl.Pipeline,
+    nax_glu: ?mtl.Pipeline,
     interleave: mtl.Pipeline,
     res_norm: mtl.Pipeline,
     rms_norm: mtl.Pipeline,
@@ -200,22 +201,39 @@ pub const Kernels = struct {
         k.rowsBy(e, x, w, y, part, f32_out, args, args.rows >= mma_rows);
     }
 
+    /// M5 NAX Tensor Unit prefill GEMM over slice-interleaved BF16 weights (`rows >= 32`, `K % 64 == 0`, 0 `P[8]` DRAM traffic).
+    pub fn rowsNax(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, part: Ref, f32_out: bool, args: RowsArgs) void {
+        var a = args;
+        if (a.w_stride == 0) a.w_stride = a.K;
+        if (a.rows >= 32 and a.K % 64 == 0) {
+            const maybe_pipe = if (f32_out) k.nax_rows_f32 else k.nax_rows_bf16;
+            if (maybe_pipe) |pipe| {
+                e.setPipeline(pipe);
+                bind(e, .{ x, w, y });
+                e.setValue(a, 3);
+                e.dispatchGroups(mtl.Size.of((a.N + 127) / 128, (a.rows + 63) / 64, 1), mtl.Size.of(256, 1, 1));
+                return;
+            }
+        }
+        k.rows(e, x, w, y, part, f32_out, a);
+    }
+
     /// `rows` on the kernel chosen by `mma` (both give the same bits); shapes the MMA path cannot tile stay scalar.
     pub fn rowsBy(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, part: Ref, f32_out: bool, args: RowsArgs, mma: bool) void {
-        _ = part;
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
         if (mma and a.K % 64 == 0 and a.N % 32 == 0) {
-            e.setPipeline(if (f32_out) k.coalesced_rows_f32 else k.coalesced_rows_bf16);
-            bind(e, .{ x, w, y });
-            e.setValue(a, 3);
-            e.dispatchGroups(mtl.Size.of(a.N / 32, (a.rows + 31) / 32, 1), mtl.Size.of(256, 1, 1));
+            k.sliced(e, x, w, null, y, part, f32_out, a);
             return;
         }
+        const nx = (a.N + 15) / 16;
+        const rb_idx: usize = if (nx <= 8 and a.rows > 1) 0 else if (nx <= 32 and a.rows > 2) 1 else rowBlock(a.rows);
+        const rb = row_blocks[rb_idx];
+        const ny: u32 = if (nx <= 32) (a.rows + rb - 1) / rb else 1;
         bind(e, .{ x, w, y });
-        e.setPipeline(if (f32_out) k.rows_f32[rowBlock(a.rows)] else k.rows_bf16[rowBlock(a.rows)]);
+        e.setPipeline(if (f32_out) k.rows_f32[rb_idx] else k.rows_bf16[rb_idx]);
         e.setValue(a, 3);
-        e.dispatchGroups(mtl.Size.of((a.N + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of(nx, ny, 1), mtl.Size.of(128, 1, 1));
     }
 
     /// act[r, n] = situ(bf16(x . g[n]), bf16(x . u[n])), bf16; `g` and `u` slice-interleaved, `part` scratch.
@@ -223,22 +241,38 @@ pub const Kernels = struct {
         k.gluBy(e, x, g, u, y, part, args, args.rows >= mma_rows);
     }
 
+    /// M5 NAX Tensor Unit fused GLU + SiTU over slice-interleaved BF16 weights (`rows >= 32`, `K % 64 == 0`).
+    pub fn gluNax(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, g: Ref, u: Ref, y: Ref, part: Ref, args: RowsArgs) void {
+        var a = args;
+        if (a.w_stride == 0) a.w_stride = a.K;
+        if (a.rows >= 32 and a.K % 64 == 0) {
+            if (k.nax_glu) |pipe| {
+                e.setPipeline(pipe);
+                bind(e, .{ x, g, u, y });
+                e.setValue(a, 4);
+                e.dispatchGroups(mtl.Size.of((a.N + 63) / 64, (a.rows + 63) / 64, 1), mtl.Size.of(256, 1, 1));
+                return;
+            }
+        }
+        k.glu(e, x, g, u, y, part, a);
+    }
+
     /// `glu` on the kernel chosen by `mma` (both give the same bits).
     pub fn gluBy(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, g: Ref, u: Ref, y: Ref, part: Ref, args: RowsArgs, mma: bool) void {
-        _ = part;
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
         if (mma and a.K % 64 == 0 and a.N % 16 == 0) {
-            e.setPipeline(k.coalesced_glu);
-            bind(e, .{ x, g, u, y });
-            e.setValue(a, 4);
-            e.dispatchGroups(mtl.Size.of(a.N / 16, (a.rows + 31) / 32, 1), mtl.Size.of(256, 1, 1));
+            k.sliced(e, x, g, u, y, part, false, a);
             return;
         }
+        const nx = (a.N + 15) / 16;
+        const rb_idx: usize = if (nx <= 8 and a.rows > 1) 0 else if (nx <= 32 and a.rows > 2) 1 else rowBlock(a.rows);
+        const rb = row_blocks[rb_idx];
+        const ny: u32 = if (nx <= 32) (a.rows + rb - 1) / rb else 1;
         bind(e, .{ x, g, u, y });
         e.setValue(a, 4);
-        e.setPipeline(k.glus[rowBlock(a.rows)]);
-        e.dispatchGroups(mtl.Size.of((a.N + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
+        e.setPipeline(k.glus[rb_idx]);
+        e.dispatchGroups(mtl.Size.of(nx, ny, 1), mtl.Size.of(128, 1, 1));
     }
 
     /// Slices [slice0, slice0 + n) of a row-split projection as fp32 partials P[s][r][n] (a rank's share of the canon).
@@ -269,7 +303,7 @@ pub const Kernels = struct {
             bind(e, .{ x, w0.at(woff), (w1 orelse w0).at(woff), part });
             e.setValue(a, 4);
             e.setValue(glu_on, 5);
-            e.dispatchGroups(mtl.Size.of(8, a.N / tile, (a.rows + 31) / 32), mtl.Size.of(128, 1, 1));
+            e.dispatchGroups(mtl.Size.of(8, (a.N + tile - 1) / tile, (a.rows + 31) / 32), mtl.Size.of(128, 1, 1));
             e.setPipeline(if (f32_out) k.slice_out_f32 else k.slice_out_bf16);
             bind(e, .{ part, y.at(c0 * ysize) });
             e.setValue(a, 2);

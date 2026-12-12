@@ -689,6 +689,72 @@ pub fn main(init: std.process.Init) !void {
         }
         try std.testing.expectEqualSlices(u32, z_ref.slice(u32, pairs_n * z_cols), z_fused.slice(u32, pairs_n * z_cols));
         std.debug.print("EXLR8_LUT_AND_SITU_ROTATE PASS: 4 MiB pmcgx_lut initialized and k3_situ_rotate bit-identical to situ_mul+rotate\n", .{});
+
+        // Verify M5 NAX rowsNax (bf16 & f32) + gluNax parity vs scalar rowsBy/gluBy across odd/tail shapes (rows=37, K=128, N=32 & rows=64, K=256, N=160)
+        for ([_]struct { rn: u32, K: u32, N: u32 }{ .{ .rn = 37, .K = 128, .N = 32 }, .{ .rn = 64, .K = 256, .N = 160 } }) |sh| {
+            const x_b = try gpu.device.buffer(sh.rn * sh.K * 2, opts);
+            defer x_b.deinit();
+            const g_raw = try gpu.device.buffer(sh.N * sh.K * 2, opts);
+            defer g_raw.deinit();
+            const u_raw = try gpu.device.buffer(sh.N * sh.K * 2, opts);
+            defer u_raw.deinit();
+            const g_int = try gpu.device.buffer(sh.N * sh.K * 2, opts);
+            defer g_int.deinit();
+            const u_int = try gpu.device.buffer(sh.N * sh.K * 2, opts);
+            defer u_int.deinit();
+            const part_b = try gpu.device.buffer(k3.kernels.partFloats(sh.rn) * 4, opts);
+            defer part_b.deinit();
+            const y_ref_f32 = try gpu.device.buffer(sh.rn * sh.N * 4, opts);
+            defer y_ref_f32.deinit();
+            const y_nax_f32 = try gpu.device.buffer(sh.rn * sh.N * 4, opts);
+            defer y_nax_f32.deinit();
+            const y_ref_bf = try gpu.device.buffer(sh.rn * sh.N * 2, opts);
+            defer y_ref_bf.deinit();
+            const y_nax_bf = try gpu.device.buffer(sh.rn * sh.N * 2, opts);
+            defer y_nax_bf.deinit();
+            const y_ref_glu = try gpu.device.buffer(sh.rn * sh.N * 2, opts);
+            defer y_ref_glu.deinit();
+            const y_nax_glu = try gpu.device.buffer(sh.rn * sh.N * 2, opts);
+            defer y_nax_glu.deinit();
+
+            const cb_nx = gpu.queue.commandBuffer();
+            const enc_nx = cb_nx.compute(.serial);
+            gpu.k.fill(enc_nx, .{ .buf = x_b }, .bf16, .{ .seed = 0x1111, .count = sh.rn * sh.K, .kind = k3.kernels.fill_w, .e0 = 6 });
+            gpu.k.fill(enc_nx, .{ .buf = g_raw }, .bf16, .{ .seed = 0x2222, .count = sh.N * sh.K, .kind = k3.kernels.fill_w, .e0 = 6 });
+            gpu.k.fill(enc_nx, .{ .buf = u_raw }, .bf16, .{ .seed = 0x3333, .count = sh.N * sh.K, .kind = k3.kernels.fill_w, .e0 = 6 });
+            gpu.k.interleaved(enc_nx, .{ .buf = g_raw }, .{ .buf = g_int }, sh.N, sh.K);
+            gpu.k.interleaved(enc_nx, .{ .buf = u_raw }, .{ .buf = u_int }, sh.N, sh.K);
+            const ra_nx: k3.kernels.RowsArgs = .{ .K = sh.K, .N = sh.N, .rows = sh.rn, .x_stride = sh.K, .y_stride = sh.N, .beta = 4.0, .lin = 25.0 };
+            gpu.k.rowsBy(enc_nx, .{ .buf = x_b }, .{ .buf = g_int }, .{ .buf = y_ref_f32 }, .{ .buf = part_b }, true, ra_nx, false);
+            gpu.k.rowsNax(enc_nx, .{ .buf = x_b }, .{ .buf = g_int }, .{ .buf = y_nax_f32 }, .{ .buf = part_b }, true, ra_nx);
+            gpu.k.rowsBy(enc_nx, .{ .buf = x_b }, .{ .buf = g_int }, .{ .buf = y_ref_bf }, .{ .buf = part_b }, false, ra_nx, false);
+            gpu.k.rowsNax(enc_nx, .{ .buf = x_b }, .{ .buf = g_int }, .{ .buf = y_nax_bf }, .{ .buf = part_b }, false, ra_nx);
+            gpu.k.gluBy(enc_nx, .{ .buf = x_b }, .{ .buf = g_int }, .{ .buf = u_int }, .{ .buf = y_ref_glu }, .{ .buf = part_b }, ra_nx, false);
+            gpu.k.gluNax(enc_nx, .{ .buf = x_b }, .{ .buf = g_int }, .{ .buf = u_int }, .{ .buf = y_nax_glu }, .{ .buf = part_b }, ra_nx);
+            enc_nx.end();
+            cb_nx.commit();
+            cb_nx.wait();
+            if (cb_nx.failure() != null) return error.GpuFailed;
+
+            const rf = y_ref_f32.slice(f32, sh.rn * sh.N);
+            const nf = y_nax_f32.slice(f32, sh.rn * sh.N);
+            for (rf, nf) |rv, nv| try std.testing.expectApproxEqAbs(rv, nv, 1e-2);
+            const rb = y_ref_bf.slice(u16, sh.rn * sh.N);
+            const nb = y_nax_bf.slice(u16, sh.rn * sh.N);
+            for (rb, nb) |rv, nv| {
+                const rfv: f32 = @bitCast(@as(u32, rv) << 16);
+                const nfv: f32 = @bitCast(@as(u32, nv) << 16);
+                try std.testing.expectApproxEqAbs(rfv, nfv, 2e-2);
+            }
+            const rg = y_ref_glu.slice(u16, sh.rn * sh.N);
+            const ng = y_nax_glu.slice(u16, sh.rn * sh.N);
+            for (rg, ng) |rv, nv| {
+                const rgv: f32 = @bitCast(@as(u32, rv) << 16);
+                const ngv: f32 = @bitCast(@as(u32, nv) << 16);
+                try std.testing.expectApproxEqAbs(rgv, ngv, 5e-2);
+            }
+        }
+        std.debug.print("K3_NAX_GEMM_GLU_PARITY PASS: M5 NAX rowsNax (bf16/f32) and gluNax match scalar across N=32/160, K=128/256, rows=37/64\n", .{});
     }
 
     // End-to-end synthetic Kimi K3.1 DSpark (k=7 greedy block + low-rank Markov head + SWA-16 ring + snapshot save/restore)

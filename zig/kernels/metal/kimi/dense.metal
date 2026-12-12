@@ -37,23 +37,37 @@ inline float k3_tree8(float v) {
 template <typename OutT, int RB>
 kernel void k3_rows(device const bfloat* X [[buffer(0)]], device const bfloat* W [[buffer(1)]],
                     device OutT* Y [[buffer(2)]], constant RowsArgs& a [[buffer(3)]],
-                    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+                    uint sg [[simdgroup_index_in_threadgroup]],
                     uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  const uint s = lane & 7, n = (tg * nsg + sg) * 4 + (lane >> 3), ks = a.K / 8;
-  if ((tg * nsg + sg) * 4 >= a.N) return;
+  const uint s = lane & 7, n = (tg.x * nsg + sg) * 4 + (lane >> 3), ks = a.K / 8;
+  if ((tg.x * nsg + sg) * 4 >= a.N) return;
   const bool live = n < a.N;
   device const uint4* wr = (device const uint4*)(W + (live ? n : 0) * a.w_stride) + s;
-  for (uint r0 = 0; r0 < a.rows; r0 += RB) {
+  for (uint r0 = tg.y * RB; r0 < a.rows; r0 += ntg.y * RB) {
     float acc[RB];
+    _Pragma("clang loop unroll(full)")
     for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
-    for (uint t = 0; t < ks / 8; ++t) {
-      const uint4 wq = wr[8 * t];
-      const float4 w0 = k3_bf16x4(wq.xy), w1 = k3_bf16x4(wq.zw);
-      for (int r = 0; r < RB; ++r) {
-        if (r0 + r >= a.rows) break;
-        acc[r] = k3_block(acc[r], *(device const uint4*)(X + (r0 + r) * a.x_stride + s * ks + 8 * t), w0, w1);
+    if (r0 + RB <= a.rows) {
+      for (uint t = 0; t < ks / 8; ++t) {
+        const uint4 wq = wr[8 * t];
+        const float4 w0 = k3_bf16x4(wq.xy), w1 = k3_bf16x4(wq.zw);
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < RB; ++r) {
+          acc[r] = k3_block(acc[r], *(device const uint4*)(X + (r0 + r) * a.x_stride + s * ks + 8 * t), w0, w1);
+        }
+      }
+    } else {
+      for (uint t = 0; t < ks / 8; ++t) {
+        const uint4 wq = wr[8 * t];
+        const float4 w0 = k3_bf16x4(wq.xy), w1 = k3_bf16x4(wq.zw);
+        for (int r = 0; r < RB; ++r) {
+          if (r0 + r >= a.rows) break;
+          acc[r] = k3_block(acc[r], *(device const uint4*)(X + (r0 + r) * a.x_stride + s * ks + 8 * t), w0, w1);
+        }
       }
     }
+    _Pragma("clang loop unroll(full)")
     for (int r = 0; r < RB; ++r) {
       const float v = k3_tree8(acc[r]);
       if (s == 0 && live && r0 + r < a.rows) Y[(r0 + r) * a.y_stride + n] = OutT(v);
@@ -65,27 +79,43 @@ kernel void k3_rows(device const bfloat* X [[buffer(0)]], device const bfloat* W
 template <int RB>
 kernel void k3_glu(device const bfloat* X [[buffer(0)]], device const bfloat* G [[buffer(1)]],
                    device const bfloat* U [[buffer(2)]], device bfloat* Y [[buffer(3)]],
-                   constant RowsArgs& a [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                   constant RowsArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                   uint2 ntg [[threadgroups_per_grid]],
                    uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
                    uint lane [[thread_index_in_simdgroup]]) {
-  const uint s = lane & 7, n = (tg * nsg + sg) * 4 + (lane >> 3), ks = a.K / 8;
-  if ((tg * nsg + sg) * 4 >= a.N) return;
+  const uint s = lane & 7, n = (tg.x * nsg + sg) * 4 + (lane >> 3), ks = a.K / 8;
+  if ((tg.x * nsg + sg) * 4 >= a.N) return;
   const bool live = n < a.N;
   device const uint4* gr = (device const uint4*)(G + (live ? n : 0) * a.w_stride) + s;
   device const uint4* ur = (device const uint4*)(U + (live ? n : 0) * a.w_stride) + s;
-  for (uint r0 = 0; r0 < a.rows; r0 += RB) {
+  for (uint r0 = tg.y * RB; r0 < a.rows; r0 += ntg.y * RB) {
     float ag[RB], au[RB];
+    _Pragma("clang loop unroll(full)")
     for (int r = 0; r < RB; ++r) ag[r] = au[r] = 0.0f;
-    for (uint t = 0; t < ks / 8; ++t) {
-      const uint4 gq = gr[8 * t], uq = ur[8 * t];
-      const float4 g0 = k3_bf16x4(gq.xy), g1 = k3_bf16x4(gq.zw), u0 = k3_bf16x4(uq.xy), u1 = k3_bf16x4(uq.zw);
-      for (int r = 0; r < RB; ++r) {
-        if (r0 + r >= a.rows) break;
-        const uint4 xq = *(device const uint4*)(X + (r0 + r) * a.x_stride + s * ks + 8 * t);
-        ag[r] = k3_block(ag[r], xq, g0, g1);
-        au[r] = k3_block(au[r], xq, u0, u1);
+    if (r0 + RB <= a.rows) {
+      for (uint t = 0; t < ks / 8; ++t) {
+        const uint4 gq = gr[8 * t], uq = ur[8 * t];
+        const float4 g0 = k3_bf16x4(gq.xy), g1 = k3_bf16x4(gq.zw), u0 = k3_bf16x4(uq.xy), u1 = k3_bf16x4(uq.zw);
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < RB; ++r) {
+          const uint4 xq = *(device const uint4*)(X + (r0 + r) * a.x_stride + s * ks + 8 * t);
+          ag[r] = k3_block(ag[r], xq, g0, g1);
+          au[r] = k3_block(au[r], xq, u0, u1);
+        }
+      }
+    } else {
+      for (uint t = 0; t < ks / 8; ++t) {
+        const uint4 gq = gr[8 * t], uq = ur[8 * t];
+        const float4 g0 = k3_bf16x4(gq.xy), g1 = k3_bf16x4(gq.zw), u0 = k3_bf16x4(uq.xy), u1 = k3_bf16x4(uq.zw);
+        for (int r = 0; r < RB; ++r) {
+          if (r0 + r >= a.rows) break;
+          const uint4 xq = *(device const uint4*)(X + (r0 + r) * a.x_stride + s * ks + 8 * t);
+          ag[r] = k3_block(ag[r], xq, g0, g1);
+          au[r] = k3_block(au[r], xq, u0, u1);
+        }
       }
     }
+    _Pragma("clang loop unroll(full)")
     for (int r = 0; r < RB; ++r) {
       const float g = float(bfloat(k3_tree8(ag[r]))), u = float(bfloat(k3_tree8(au[r])));
       if (s == 0 && live && r0 + r < a.rows) Y[(r0 + r) * a.y_stride + n] = bfloat(k3_situ(g, u, a.beta, a.lin));
@@ -95,7 +125,7 @@ kernel void k3_glu(device const bfloat* X [[buffer(0)]], device const bfloat* G 
 
 #define K3_ROWS(T, NAME, RB) \
   template [[host_name("k3_rows_" #NAME "_r" #RB)]] kernel void k3_rows<T, RB>( \
-      device const bfloat*, device const bfloat*, device T*, constant RowsArgs&, uint, uint, uint, uint);
+      device const bfloat*, device const bfloat*, device T*, constant RowsArgs&, uint2, uint2, uint, uint, uint);
 K3_ROWS(bfloat, bf16, 1)
 K3_ROWS(bfloat, bf16, 2)
 K3_ROWS(bfloat, bf16, 4)
@@ -107,7 +137,7 @@ K3_ROWS(float, f32, 8)
 
 #define K3_GLU(RB) \
   template [[host_name("k3_glu_r" #RB)]] kernel void k3_glu<RB>(device const bfloat*, device const bfloat*, \
-      device const bfloat*, device bfloat*, constant RowsArgs&, uint, uint, uint, uint);
+      device const bfloat*, device bfloat*, constant RowsArgs&, uint2, uint2, uint, uint, uint);
 K3_GLU(1)
 K3_GLU(2)
 K3_GLU(4)

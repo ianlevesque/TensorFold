@@ -182,22 +182,30 @@ kernel void tf_exlr8_prompt_nax16(const device float* X [[buffer(0)]], const dev
       TF_UNROLL
       for (uint sub = 0; sub < 2; ++sub) {
         const uint r = 2 * rq + sub;
-        half wh[8];
-        if (v4_pair) {
+        if (pmul1x) {
           const uint3 now = next_words;
           next_words = tf_exlr8_job_words<1>(
               reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
-          if (pmul1x) tf_exlr8_job_unpack<5>(now, lane, j.k, L, wh);
-          else tf_exlr8_job_unpack<1>(now, lane, j.k, L, wh, pmcgx_lut);
+          float wf[8];
+          tf_exlr8_job_unpack<5>(now, lane, j.k, L, wf);
+          wt[sub] = tf_exlr8_nax_wt(wf, home, lane, w_scale);
         } else {
-          const device uint* tile = reinterpret_cast<const device uint*>(run + (8 * r + sg) * TB);
-          switch (j.k) {
-            case 2: tf_exlr8_decode<2>(tile, lane, wh); break;
-            case 3: tf_exlr8_decode<3>(tile, lane, wh); break;
-            default: tf_exlr8_decode<4>(tile, lane, wh); break;
+          half wh[8];
+          if (v4_pair) {
+            const uint3 now = next_words;
+            next_words = tf_exlr8_job_words<1>(
+                reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+            tf_exlr8_job_unpack<1>(now, lane, j.k, L, wh, pmcgx_lut);
+          } else {
+            const device uint* tile = reinterpret_cast<const device uint*>(run + (8 * r + sg) * TB);
+            switch (j.k) {
+              case 2: tf_exlr8_decode<2>(tile, lane, wh); break;
+              case 3: tf_exlr8_decode<3>(tile, lane, wh); break;
+              default: tf_exlr8_decode<4>(tile, lane, wh); break;
+            }
           }
+          wt[sub] = tf_exlr8_nax_wt(wh, home, lane, w_scale);
         }
-        wt[sub] = tf_exlr8_nax_wt(wh, home, lane, w_scale);
       }
       tfp::frag<bfloat> x0, x1;
       tfp::frag_get_tg(x0, xs, TF_PLD, 0, 32 * rq, home);
@@ -306,6 +314,37 @@ kernel void tf_exlr8_prompt_nax(const device float* X [[buffer(0)]], const devic
     const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
     tfp::frag<float> part[2] = {tfp::frag<float>(0.0f), tfp::frag<float>(0.0f)};
     for (uint r = 0; r < 8; ++r) {
+#ifndef TF_SIMD_FRAGS
+      tfp::frag<bfloat> wt;
+      if (pmul1x) {
+        const uint3 now = next_words;
+        next_words = tf_exlr8_job_words<1>(
+            reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+        float wf[8];
+        tf_exlr8_job_unpack<5>(now, lane, j.k, L, wf);
+        wt = tf_exlr8_nax_wt(wf, home, lane, w_scale);
+      } else {
+        half wh[8];
+        if (v4_pair) {
+          const uint3 now = next_words;
+          next_words = tf_exlr8_job_words<1>(
+              reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+          tf_exlr8_job_unpack<1>(now, lane, j.k, L, wh, pmcgx_lut);
+        } else {
+          const device uint* tile = reinterpret_cast<const device uint*>(run + (8 * r + sg) * TB);
+          switch (j.k) {
+            case 2: tf_exlr8_decode<2>(tile, lane, wh); break;
+            case 3: tf_exlr8_decode<3>(tile, lane, wh); break;
+            default: tf_exlr8_decode<4>(tile, lane, wh); break;
+          }
+        }
+        wt = tf_exlr8_nax_wt(wh, home, lane, w_scale);
+      }
+      tfp::frag<bfloat> x0, x1;
+      tfp::frag_get_tg(x0, xs, TF_PLD, 0, 16 * r, home);
+      tfp::frag_get_tg(x1, xs, TF_PLD, 16, 16 * r, home);
+      tfp::mma_16x32<false, true>(part[0], part[1], wt, x0, x1);
+#else
       half wh[8];
       if (v4_pair) {
         const uint3 now = next_words;
@@ -321,13 +360,6 @@ kernel void tf_exlr8_prompt_nax(const device float* X [[buffer(0)]], const devic
           default: tf_exlr8_decode<4>(tile, lane, wh); break;
         }
       }
-#ifndef TF_SIMD_FRAGS
-      const tfp::frag<bfloat> wt = tf_exlr8_nax_wt(wh, home, lane, w_scale);
-      tfp::frag<bfloat> x0, x1;
-      tfp::frag_get_tg(x0, xs, TF_PLD, 0, 16 * r, home);
-      tfp::frag_get_tg(x1, xs, TF_PLD, 16, 16 * r, home);
-      tfp::mma_16x32<false, true>(part[0], part[1], wt, x0, x1);
-#else
       TF_UNROLL
       for (uint n = 0; n < 8; ++n) {
         const uint in = 2 * (lane % 4) + (n & 1) + 8 * ((n >> 1) & 1), out = lane / 4 + 8 * (n >> 2);
@@ -434,6 +466,40 @@ kernel void tf_exlr8_prompt_nax64(const device float* X [[buffer(0)]], const dev
         tfp::frag<float>(0.0f), tfp::frag<float>(0.0f),
     };
     for (uint r = 0; r < 8; ++r) {
+#ifndef TF_SIMD_FRAGS
+      tfp::frag<bfloat> wt;
+      if (pmul1x) {
+        const uint3 now = next_words;
+        next_words = tf_exlr8_job_words<1>(
+            reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+        float wf[8];
+        tf_exlr8_job_unpack<5>(now, lane, j.k, L, wf);
+        wt = tf_exlr8_nax_wt(wf, home, lane, w_scale);
+      } else {
+        half wh[8];
+        if (v4_pair) {
+          const uint3 now = next_words;
+          next_words = tf_exlr8_job_words<1>(
+              reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+          tf_exlr8_job_unpack<1>(now, lane, j.k, L, wh, pmcgx_lut);
+        } else {
+          const device uint* tile = reinterpret_cast<const device uint*>(run + (8 * r + sg) * TB);
+          switch (j.k) {
+            case 2: tf_exlr8_decode<2>(tile, lane, wh); break;
+            case 3: tf_exlr8_decode<3>(tile, lane, wh); break;
+            default: tf_exlr8_decode<4>(tile, lane, wh); break;
+          }
+        }
+        wt = tf_exlr8_nax_wt(wh, home, lane, w_scale);
+      }
+      tfp::frag<bfloat> x0, x1, x2, x3;
+      tfp::frag_get_tg(x0, xs, TF_PLD, 0, 16 * r, home);
+      tfp::frag_get_tg(x1, xs, TF_PLD, 16, 16 * r, home);
+      tfp::frag_get_tg(x2, xs, TF_PLD, 32, 16 * r, home);
+      tfp::frag_get_tg(x3, xs, TF_PLD, 48, 16 * r, home);
+      tfp::mma_16x32<false, true>(part[0], part[1], wt, x0, x1);
+      tfp::mma_16x32<false, true>(part[2], part[3], wt, x2, x3);
+#else
       half wh[8];
       if (v4_pair) {
         const uint3 now = next_words;
@@ -449,16 +515,6 @@ kernel void tf_exlr8_prompt_nax64(const device float* X [[buffer(0)]], const dev
           default: tf_exlr8_decode<4>(tile, lane, wh); break;
         }
       }
-#ifndef TF_SIMD_FRAGS
-      const tfp::frag<bfloat> wt = tf_exlr8_nax_wt(wh, home, lane, w_scale);
-      tfp::frag<bfloat> x0, x1, x2, x3;
-      tfp::frag_get_tg(x0, xs, TF_PLD, 0, 16 * r, home);
-      tfp::frag_get_tg(x1, xs, TF_PLD, 16, 16 * r, home);
-      tfp::frag_get_tg(x2, xs, TF_PLD, 32, 16 * r, home);
-      tfp::frag_get_tg(x3, xs, TF_PLD, 48, 16 * r, home);
-      tfp::mma_16x32<false, true>(part[0], part[1], wt, x0, x1);
-      tfp::mma_16x32<false, true>(part[2], part[3], wt, x2, x3);
-#else
       TF_UNROLL
       for (uint n = 0; n < 8; ++n) {
         const uint in = 2 * (lane % 4) + (n & 1) + 8 * ((n >> 1) & 1), out = lane / 4 + 8 * (n >> 2);

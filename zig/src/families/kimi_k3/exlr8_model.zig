@@ -31,7 +31,7 @@ pub const nax_gu_cap: u32 = nax_max_tiles * 48; // 24 gate + 24 up jobs per 17..
 pub const nax_down_cap: u32 = nax_max_tiles * 28; // 28 output-block jobs per 17..32-row NAX32 tile
 pub const wide_gu_cap: u32 = wide_max_tiles * 48; // 24 gate + 24 up jobs per 33..64-row NAX64 tile
 pub const wide_down_cap: u32 = wide_max_tiles * 28; // 28 output-block jobs per 33..64-row NAX64 tile
-pub const small_m_base: u32 = one_max_experts * 2;
+pub const small_m_base: u32 = one_max_experts * 4;
 pub const nax_m_base: u32 = small_m_base + small_max_experts * 32;
 pub const wide_m_base: u32 = nax_m_base + nax_max_tiles * 64;
 pub const gu_job_cap: u32 = one_gu_cap;
@@ -91,7 +91,9 @@ pub const Exlr8MoeLayer = struct {
     shared_halves: mtl.Buffer,
     shared_signs: mtl.Buffer,
     shared_gu_jobs: mtl.Buffer,
+    shared_gu_split2_jobs: mtl.Buffer,
     shared_down_jobs: mtl.Buffer,
+    shared_down_split2_jobs: mtl.Buffer,
     shared_sv_buf: mtl.Buffer,
     shared_down_suh: u32,
     shared_down_block: u32,
@@ -101,9 +103,10 @@ pub const Exlr8MoeLayer = struct {
 
     pub fn buffers(l: *const Exlr8MoeLayer, out: *std.ArrayList(mtl.Buffer), gpa: std.mem.Allocator) !void {
         try out.appendSlice(gpa, &.{
-            l.routed_weights,   l.routed_bases,   l.routed_halves,  l.routed_signs, l.routed_desc,
-            l.shared_bases,     l.shared_halves,  l.shared_signs,   l.shared_gu_jobs,
-            l.shared_down_jobs, l.shared_sv_buf,
+            l.routed_weights,        l.routed_bases,           l.routed_halves,  l.routed_signs, l.routed_desc,
+            l.shared_bases,          l.shared_halves,          l.shared_signs,   l.shared_gu_jobs,
+            l.shared_gu_split2_jobs, l.shared_down_jobs,       l.shared_down_split2_jobs,
+            l.shared_sv_buf,
         });
         if (l.shared_file != null) try out.append(gpa, l.shared_weights);
     }
@@ -119,7 +122,9 @@ pub const Exlr8MoeLayer = struct {
         l.shared_halves.deinit();
         l.shared_signs.deinit();
         l.shared_gu_jobs.deinit();
+        l.shared_gu_split2_jobs.deinit();
         l.shared_down_jobs.deinit();
+        l.shared_down_split2_jobs.deinit();
         l.shared_sv_buf.deinit();
         if (l.shared_file) |*sf| sf.close(io);
         l.routed_file.close(io);
@@ -174,7 +179,7 @@ pub const Exlr8Runtime = struct {
             .{ "sh_gu", R * 2 * @as(usize, c.shared_inter) * 2 },
             .{ "sh_rot_act", R * @as(usize, c.shared_inter) * 4 },
             .{ "sh_z", R * @as(usize, c.hidden) * 4 },
-            .{ "sh_ones", R * 4 },
+            .{ "sh_ones", 2 * R * 4 },
             .{ "dummy_where", 16 },
         };
         var made: usize = 0;
@@ -185,7 +190,7 @@ pub const Exlr8Runtime = struct {
             @field(rt, b[0]) = try device.buffer(@max(b[1], 16), opts);
             made += 1;
         }
-        @memset(rt.sh_ones.slice(f32, R), 1.0);
+        @memset(rt.sh_ones.slice(f32, 2 * R), 1.0);
         @memset(rt.z_buf.slice(f32, max_window_pairs * c.latent), 0.0);
         return rt;
     }
@@ -468,8 +473,12 @@ fn loadExlr8MoeLayer(
 
     var s_gu_jobs: std.ArrayList(op.Job) = .empty;
     defer s_gu_jobs.deinit(gpa);
+    var s_gu_split2_jobs: std.ArrayList(op.Job) = .empty;
+    defer s_gu_split2_jobs.deinit(gpa);
     var s_down_jobs: std.ArrayList(op.Job) = .empty;
     defer s_down_jobs.deinit(gpa);
+    var s_down_split2_jobs: std.ArrayList(op.Job) = .empty;
+    defer s_down_split2_jobs.deinit(gpa);
 
     const hidden_blocks: usize = c.hidden / 128; // 56
     const sh_eid: usize = c.experts;
@@ -562,6 +571,32 @@ fn loadExlr8MoeLayer(
             .raw = 1,
         });
     }
+    const gu_b0: u32 = @intCast(hidden_blocks / 2);
+    const gu_b1: u32 = @intCast(hidden_blocks - hidden_blocks / 2);
+    const sh_2inter: u32 = @intCast(2 * sh_hn * 128);
+    for ([_]struct { b0: u32, bn: u32, sp: u32 }{ .{ .b0 = 0, .bn = gu_b0, .sp = 0 }, .{ .b0 = gu_b0, .bn = gu_b1, .sp = 1 } }) |part| {
+        for (s_gu_jobs.items) |gj| {
+            var sj = gj;
+            sj.blocks = part.bn;
+            sj.base = gj.base + part.b0;
+            sj.in_scale = gj.in_scale + part.b0;
+            sj.x_col = 128 * part.b0;
+            sj.y_col = part.sp * sh_2inter + gj.y_col;
+            try s_gu_split2_jobs.append(gpa, sj);
+        }
+    }
+    const dn_h0: u32 = @intCast(sh_hn / 2);
+    const dn_h1: u32 = @intCast(sh_hn - sh_hn / 2);
+    for ([_]struct { h0: u32, hn: u32, sp: u32 }{ .{ .h0 = 0, .hn = dn_h0, .sp = 0 }, .{ .h0 = dn_h0, .hn = dn_h1, .sp = 1 } }) |part| {
+        for (s_down_jobs.items) |dj| {
+            var sj = dj;
+            sj.blocks = part.hn;
+            sj.base = dj.base + part.h0;
+            sj.x_col = 128 * part.h0;
+            sj.y_col = part.sp * c.hidden + dj.y_col;
+            try s_down_split2_jobs.append(gpa, sj);
+        }
+    }
 
     const r_file = xl.files[r_slot].?;
     xl.files[r_slot] = null;
@@ -601,9 +636,13 @@ fn loadExlr8MoeLayer(
     errdefer out.shared_signs.deinit();
     out.shared_gu_jobs = try bufFromSlice(device, op.Job, s_gu_jobs.items);
     errdefer out.shared_gu_jobs.deinit();
+    out.shared_gu_split2_jobs = try bufFromSlice(device, op.Job, s_gu_split2_jobs.items);
+    errdefer out.shared_gu_split2_jobs.deinit();
     out.shared_down_jobs = try bufFromSlice(device, op.Job, s_down_jobs.items);
     errdefer out.shared_down_jobs.deinit();
-    const sv_arr = [4]u32{ sh_down_blk, 0, 0, 0 };
+    out.shared_down_split2_jobs = try bufFromSlice(device, op.Job, s_down_split2_jobs.items);
+    errdefer out.shared_down_split2_jobs.deinit();
+    const sv_arr = [4]u32{ sh_down_blk, sh_down_blk, 0, 0 };
     out.shared_sv_buf = try bufFromSlice(device, u32, &sv_arr);
     out.shared_down_suh = sh_down_suh;
     out.shared_down_block = sh_down_blk;
@@ -943,7 +982,7 @@ fn encodeRoutedLocal(
                 .sets = 1,
             },
             .{ .buf = rt.gu_buf },
-            1,
+            2,
             c.latent,
             2 * c.moe_inter,
             false,
@@ -1051,7 +1090,7 @@ fn encodeRoutedLocal(
                 .sets = 1,
             },
             .{ .buf = rt.z_buf },
-            1,
+            2,
             c.moe_inter,
             c.latent,
             true,
@@ -1189,6 +1228,81 @@ fn encodeSharedLocal(
         1,
         null,
     );
+    const split2 = sc.rows <= 16 and hidden_blocks >= 2 and lx.local_sh_halves >= 2;
+    if (split2) {
+        const gu_s2: op.Tables = .{
+            .weights = lx.shared_weights,
+            .bases = lx.shared_bases,
+            .halves = lx.shared_halves,
+            .signs = lx.shared_signs,
+            .jobs = lx.shared_gu_split2_jobs,
+            .count = 4 * lx.local_sh_halves,
+            .blocks = hidden_blocks / 2,
+            .sets = 1,
+        };
+        if (sc.rows >= 2) {
+            try pp.encodeNax(&rt.prompt_pipes, e, .{ .buf = rt.sh_rot_in }, gu_s2, .{ .buf = rt.sh_gu }, sc.rows, c.hidden, 4 * sh_inter, true, null);
+        } else {
+            try op.encodeProject(&rt.pipes, e, .{ .buf = rt.sh_rot_in }, gu_s2, .{ .buf = rt.sh_gu }, 1, c.hidden, 4 * sh_inter, true, null);
+        }
+        k.situRotate(
+            e,
+            .{ .buf = rt.sh_gu },
+            .{ .buf = lx.shared_halves },
+            .{ .buf = rt.dummy_where },
+            .{ .buf = rt.dummy_where },
+            .{ .buf = rt.sh_rot_act },
+            .{ .buf = rt.sh_z },
+            .{
+                .rows = sc.rows,
+                .halves = lx.local_sh_halves,
+                .check_where = 0,
+                .z_blocks = 0,
+                .fixed_scale = lx.shared_down_suh,
+                .per_row_scale = 0,
+                .split_gu = 1,
+                .beta = c.situ_beta,
+                .lin = c.situ_linear,
+            },
+        );
+        const down_s2: op.Tables = .{
+            .weights = lx.shared_weights,
+            .bases = lx.shared_bases,
+            .halves = lx.shared_halves,
+            .signs = lx.shared_signs,
+            .jobs = lx.shared_down_split2_jobs,
+            .count = 2 * hidden_blocks,
+            .blocks = lx.local_sh_halves / 2,
+            .sets = 1,
+        };
+        if (sc.rows >= 2) {
+            try pp.encodeNax(&rt.prompt_pipes, e, .{ .buf = rt.sh_rot_act }, down_s2, .{ .buf = rt.sh_z }, sc.rows, sh_inter, 2 * c.hidden, true, null);
+        } else {
+            try op.encodeProject(&rt.pipes, e, .{ .buf = rt.sh_rot_act }, down_s2, .{ .buf = rt.sh_z }, 1, sh_inter, 2 * c.hidden, true, null);
+        }
+        try op.encodeCombine(
+            &rt.pipes,
+            e,
+            .{ .buf = rt.sh_z },
+            .{ .buf = rt.sh_ones },
+            .{ .buf = lx.shared_sv_buf },
+            lx.shared_halves,
+            lx.shared_signs,
+            y_out,
+            .{
+                .rows = sc.rows,
+                .slots = 2,
+                .z_stride = 2 * c.hidden,
+                .z_slot = c.hidden,
+                .y_stride = c.hidden,
+                .y_f32 = @intFromBool(y_f32),
+                .sign = c.hidden,
+                .per_row = 0,
+            },
+            hidden_blocks,
+        );
+        return;
+    }
     const gu_tables: op.Tables = .{
         .weights = lx.shared_weights,
         .bases = lx.shared_bases,
@@ -1299,6 +1413,11 @@ pub fn runMoe(
         p.sumBf16WireTwo(e, .{ .buf = sc.ysum }, c.latent, c.latent, .{ .buf = sc.sh }, c.hidden, c.hidden, sc.rows);
     }
     k.rmsNorm(e.*, sc.ref("ysum"), w.norm.ref, sc.ref("ynorm"), sc.rows, .{ .D = c.latent, .x_stride = c.latent, .y_stride = c.latent, .eps = c.eps });
-    k.rows(e.*, sc.ref("ynorm"), w.up.ref, sc.ref("up"), sc.ref("part"), false, .{ .K = c.latent, .N = c.hidden, .rows = sc.rows, .x_stride = c.latent, .y_stride = c.hidden });
+    const up_a: kernels.RowsArgs = .{ .K = c.latent, .N = c.hidden, .rows = sc.rows, .x_stride = c.latent, .y_stride = c.hidden };
+    if (sc.rows >= 32) {
+        k.rowsNax(e.*, sc.ref("ynorm"), w.up.ref, sc.ref("up"), sc.ref("part"), false, up_a);
+    } else {
+        k.rows(e.*, sc.ref("ynorm"), w.up.ref, sc.ref("up"), sc.ref("part"), false, up_a);
+    }
     k.add(e.*, sc.ref("up"), sc.ref("sh"), sc.ref("delta"), sc.rows * c.hidden);
 }
