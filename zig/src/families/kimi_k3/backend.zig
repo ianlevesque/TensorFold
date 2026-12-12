@@ -27,6 +27,7 @@ pub const Metal = struct {
     slots: []Slot,
     last: mtl.Buffer,
     resident: mtl.ResidencySet,
+    resident_on_queue: bool = false,
     values: []f32,
     answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
     next: u64 = 0,
@@ -73,7 +74,9 @@ pub const Metal = struct {
         errdefer resident.deinit();
         for (buffers.items) |b| resident.add(b);
         resident.commit();
-        queue.addResidencySet(resident);
+        resident.requestResidency();
+        const attach_queue = device.allocated() < (200 << 30);
+        if (attach_queue) queue.addResidencySet(resident);
         m.* = .{
             .a = a,
             .graph = graph,
@@ -87,6 +90,7 @@ pub const Metal = struct {
             .last = last,
             .values = values,
             .resident = resident,
+            .resident_on_queue = attach_queue,
         };
         return m;
     }
@@ -96,7 +100,7 @@ pub const Metal = struct {
         while (it.next()) |s| s.*.deinit(m.a);
         m.peer_snaps.deinit(m.a);
         m.cmd_words.deinit(m.a);
-        m.queue.removeResidencySet(m.resident);
+        if (m.resident_on_queue) m.queue.removeResidencySet(m.resident);
         m.resident.deinit();
         m.last.deinit();
         m.state.deinit();
@@ -178,7 +182,7 @@ pub const Metal = struct {
         try m.scratch.load(&m.state, segments, ids);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
-        const cb = m.queue.commandBuffer();
+        const cb = m.queue.commandBufferUnretained();
         var encoder = cb.compute(.serial);
         const ep = m.graph.plan.experts(&m.graph.c);
         var local = @import("experts.zig").Local{ .k = m.k, .c = &m.graph.c, .first = ep.lo, .last = ep.hi };

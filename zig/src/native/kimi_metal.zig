@@ -25,6 +25,7 @@ const Host = struct {
     clock: lanes.backend.WallClock = undefined,
     core: ?lanes.Engine = null,
     host: ?api.LaneHost = null,
+    warm: mtl.keepalive.Target = undefined,
     follower: ?std.Thread = null,
     limit: u64 = 0,
     started: bool = false,
@@ -255,6 +256,8 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         h.host.?.health = .{ .ctx = h, .read = Host.healthy };
     }
     h.host.?.memory = .{ .ctx = h, .read = Host.readMemory };
+    h.warm = .{ .queue = gpu.queue, .scratch = m.last };
+    h.host.?.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
     if (rank0 and cache > 0) {
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } }, .{ .chunk = 256, .min_prompt = 0, .warm = .on, .repeat_min = 1 }, cache);
         if (o.keep) |n| h.cache.?.most = @intCast(n);

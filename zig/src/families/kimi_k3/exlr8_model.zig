@@ -192,6 +192,12 @@ fn wrapMapped(device: mtl.Device, file: *const st.File) !mtl.Buffer {
         @memcpy(b.slice(u8, file.map.memory.len), file.map.memory);
         return b;
     }
+    var touch_acc: u8 = 0;
+    var off: usize = 0;
+    while (off < file.map.memory.len) : (off += 16384) {
+        touch_acc +%= @as(*const volatile u8, @ptrCast(file.map.memory.ptr + off)).*;
+    }
+    std.mem.doNotOptimizeAway(touch_acc);
     const aligned = std.mem.alignForward(usize, file.map.memory.len, 16384);
     return device.bufferNoCopy(@constCast(file.map.memory.ptr), aligned, opts);
 }
@@ -803,7 +809,7 @@ pub fn runRouted(
                 .jobs = rt.jobs,
                 .count = gu_job_cap,
                 .blocks = latent_blocks,
-                .sets = 1,
+                .sets = if (rn <= 2) 4 else if (rn <= 4) 2 else 1,
             },
             .{ .buf = rt.gu_buf },
             rn,
@@ -853,7 +859,7 @@ pub fn runRouted(
                 .jobs_off = @as(usize, gu_job_cap) * @sizeOf(op.Job),
                 .count = down_job_cap,
                 .blocks = halves,
-                .sets = 1,
+                .sets = if (rn <= 2) 4 else if (rn <= 4) 2 else 1,
             },
             .{ .buf = rt.z_buf },
             rn,
