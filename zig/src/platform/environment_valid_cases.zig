@@ -17,6 +17,8 @@ pub const valid = [_]Case{
     .{ .name = "TF_X_DRAFT_GATHER", .raw = "1", .n = 1 },
     .{ .name = "TF_TP_HOST_SYNC", .raw = "0", .n = 0 },
     .{ .name = "TF_TP_HOST_SYNC", .raw = "1", .n = 1 },
+    .{ .name = "TF_PAIR_SHARED_EVENT", .raw = "0", .n = 0 },
+    .{ .name = "TF_PAIR_SHARED_EVENT", .raw = "1", .n = 1 },
     .{ .name = "TF_CUDA_QWEN_PROMPT_STAGES2", .raw = "0", .n = 0 },
     .{ .name = "TF_CUDA_QWEN_PROMPT_STAGES2", .raw = "1", .n = 1 },
     .{ .name = "TF_MINIMAX_Q8_GROUPED", .raw = "0", .n = 0 },

@@ -66,6 +66,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_X_DRAFT_GATHER", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_GLM_INDEX_NAN", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0; preserve NaN in GLM-Flash index scores)" },
     .{ .name = "TF_TP_HOST_SYNC", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; both Flash Next TP ranks use CPU publication and shared-event command buffers)" },
+    .{ .name = "TF_PAIR_SHARED_EVENT", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0 uses in-encoder pair_fast_seam; 1 falls back to MTLSharedEvent seam64)" },
     .{ .name = "TF_INK2_GPU_TOKENS", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 enables Inkling plain decode GPU token flights)" },
     .{ .name = "TF_INK2_PREFILL_1024", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0 keeps 256-row Inkling 2 Mini Metal prompt chunks; 1 takes 1024-row chunks)" },
     .{ .name = "TF_CUDA_PREFILL_TRACE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; one CUDA Qwen prompt stage ledger)" },
