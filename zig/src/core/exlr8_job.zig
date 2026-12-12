@@ -15,11 +15,11 @@ pub fn capacity(rows: usize) usize {
 }
 
 /// (row capacity, sets) of the split kernels: a job's blocks round-robin over S sets of 8 simdgroups, the same bits.
-pub const splits = [_][2]usize{ .{ 1, 2 }, .{ 1, 4 }, .{ 2, 2 }, .{ 2, 4 }, .{ 4, 2 }, .{ 8, 2 } };
+pub const splits = [_][2]usize{ .{ 1, 2 }, .{ 1, 4 }, .{ 2, 2 }, .{ 2, 4 }, .{ 4, 2 } };
 
 /// Sets for `count` jobs of `blocks` blocks at `rows` rows: few long jobs leave cores idle, so their blocks split.
 pub fn sets(count: usize, blocks: usize, rows: usize) usize {
-    if (count == 0 or blocks < 12 or rows > 8) return 1;
+    if (count == 0 or blocks < 12 or rows > 4) return 1;
     if (count <= 32 and blocks >= 24 and rows <= 2) return 4;
     return if (count <= 160) 2 else 1;
 }
