@@ -179,7 +179,7 @@ pub const Metal = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = m.queue.commandBuffer();
-        const encoder = cb.compute(.serial);
+        var encoder = cb.compute(.serial);
         const ep = m.graph.plan.experts(&m.graph.c);
         var local = @import("experts.zig").Local{ .k = m.k, .c = &m.graph.c, .first = ep.lo, .last = ep.hi };
         const only_last = segments.len == 1 and segments[0].commit and segments[0].rows > 1;
@@ -195,7 +195,7 @@ pub const Metal = struct {
             .exlr8_rt = if (m.graph.exlr8_rt) |*rt| rt else null,
             .exlr8_layers = m.graph.exlr8_layers.items,
             .only_last_logits = only_last,
-        }, encoder, null) catch |err| {
+        }, &encoder, null) catch |err| {
             encoder.end();
             return err;
         };

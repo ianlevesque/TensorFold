@@ -76,8 +76,8 @@ fn round(run: Run, segs: []const k3.round.Segment, rows: []const Row, out: *Resu
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const cb = run.queue.commandBuffer();
-    const e = cb.compute(.serial);
-    try k3.layer.encode(run.ctx, e, run.layer, run.w);
+    var e = cb.compute(.serial);
+    try k3.layer.encode(run.ctx, &e, run.layer, run.w);
     e.end();
     cb.commit();
     cb.wait();

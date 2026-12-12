@@ -26,24 +26,24 @@ pub const Stage = struct {
     embed: ?Tensor = null,
 
     /// The round's rows through this stage; a later stage takes over prefix, delta and the block planes.
-    pub fn encode(s: Stage, x: layer.Ctx, e: mtl.ComputeEncoder, taps: ?Taps) !void {
+    pub fn encode(s: Stage, x: layer.Ctx, e: *mtl.ComputeEncoder, taps: ?Taps) !void {
         const sc = x.sc;
         if (x.c.dsa != null) for (sc.mrows.slice(kernels.MlaRow, sc.rows)) |r| try x.c.checkEnd(r.pos, 1);
-        if (s.first == 0) x.k.embedRows(e, sc.ref("ids"), (s.embed orelse return error.NoEmbedding).ref, sc.ref("prefix"), sc.rows, x.c.hidden);
+        if (s.first == 0) x.k.embedRows(e.*, sc.ref("ids"), (s.embed orelse return error.NoEmbedding).ref, sc.ref("prefix"), sc.rows, x.c.hidden);
         for (s.first..s.last) |li| {
             const i: u32 = @intCast(li);
             try layer.encode(x, e, i, &s.layers[i - s.first]);
             const t = taps orelse continue;
             for (t.layers, 0..) |tl, j| if (tl == i) {
                 const plane = @as(usize, sc.rows_max) * x.c.hidden * 2;
-                x.k.add(e, sc.ref("prefix"), sc.ref("delta"), .{ .buf = t.out, .off = j * plane }, sc.rows * x.c.hidden);
+                x.k.add(e.*, sc.ref("prefix"), sc.ref("delta"), .{ .buf = t.out, .off = j * plane }, sc.rows * x.c.hidden);
             };
         }
         if (s.head) |h| {
             layer.head(x, e, h, s.last);
             const r0: u32 = if (x.only_last_logits and sc.rows > 1) sc.rows - 1 else 0;
             const rn: u32 = sc.rows - r0;
-            x.k.greedy(e, sc.ref("logits").at(@as(usize, r0) * x.c.vocab * 2), sc.ref("tokens").at(@as(usize, r0) * 4), rn, x.c.vocab);
+            x.k.greedy(e.*, sc.ref("logits").at(@as(usize, r0) * x.c.vocab * 2), sc.ref("tokens").at(@as(usize, r0) * 4), rn, x.c.vocab);
         }
     }
 };

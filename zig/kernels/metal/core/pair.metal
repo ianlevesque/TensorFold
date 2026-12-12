@@ -158,13 +158,16 @@ kernel void pair_solo_argmax(const device float* logits [[buffer(0)]], constant 
   if (lane == 0) picks[r] = at;
 }
 
-// Row r: out = bf16(rank 0's fp32 part + rank 1's fp32 part).
-kernel void pair_sum_bf16(device atomic_uint* sync [[buffer(0)]], device atomic_uint* flag [[buffer(1)]],
-                          constant PairRows& a [[buffer(2)]], const device float* mine [[buffer(3)]],
-                          device atomic_uint* peer [[buffer(4)]], device bfloat* out [[buffer(5)]],
+// Row r: out = bf16(rank 0's fp32 part + rank 1's fp32 part) after the SharedEvent seam has landed both parts.
+kernel void pair_sum_bf16(device atomic_uint* sync [[buffer(0)]], constant PairRows& a [[buffer(1)]],
+                          const device float* mine [[buffer(2)]], device atomic_uint* peer [[buffer(3)]],
+                          device bfloat* out [[buffer(4)]],
                           uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
-  pair_post_wait(sync, flag, a.x, t);
-  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (atomic_load_explicit(&sync[GAVE_UP], memory_order_relaxed) != 0u) {
+    device ushort* out_bits = reinterpret_cast<device ushort*>(out);
+    for (uint i = t; i < a.width; i += 256) out_bits[ulong(r) * a.stride + i] = 0x7FC0u;
+    return;
+  }
   for (uint i = t; i < a.width; i += 256) {
     const ulong at = ulong(r) * a.width + i;
     const float other = as_type<float>(atomic_load_explicit(&peer[at], memory_order_relaxed));
@@ -182,15 +185,20 @@ kernel void pair_solo_sum_bf16(constant PairRows& a [[buffer(0)]], const device 
 }
 
 // Row r: gather rank 0's and rank 1's bf16 halves (a.width bf16 values = a.width/2 u32 words each) into out [rows, 2*a.width].
-kernel void pair_gather_bf16(device atomic_uint* sync [[buffer(0)]], device atomic_uint* flag [[buffer(1)]],
-                             constant PairRows& a [[buffer(2)]], const device uint* mine [[buffer(3)]],
-                             device atomic_uint* peer [[buffer(4)]], device uint* out [[buffer(5)]],
+kernel void pair_gather_bf16(device atomic_uint* sync [[buffer(0)]], constant PairRows& a [[buffer(1)]],
+                             const device uint* mine [[buffer(2)]], device atomic_uint* peer [[buffer(3)]],
+                             device uint* out [[buffer(4)]],
                              uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
-  pair_post_wait(sync, flag, a.x, t);
-  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   const uint hw = a.width / 2, ow = a.stride / 2;
   const uint m0 = a.rank == 0 ? 0u : hw;
   const uint p0 = a.rank == 0 ? hw : 0u;
+  if (atomic_load_explicit(&sync[GAVE_UP], memory_order_relaxed) != 0u) {
+    for (uint i = t; i < hw; i += 256) {
+      out[ulong(r) * ow + m0 + i] = 0x7FC07FC0u;
+      out[ulong(r) * ow + p0 + i] = 0x7FC07FC0u;
+    }
+    return;
+  }
   for (uint i = t; i < hw; i += 256) {
     const ulong at = ulong(r) * hw + i;
     out[ulong(r) * ow + m0 + i] = mine[at];

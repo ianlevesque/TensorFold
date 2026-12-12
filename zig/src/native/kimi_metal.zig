@@ -241,7 +241,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .lanes = streams,
         .context_window = @intCast(capacity),
         .prefill_step = 256,
-        .structures = false,
+        .structures = true,
         .thinking_budget = false,
         .reasoning = true,
         .prompt_cache = rank0 and cache > 0,

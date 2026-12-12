@@ -6,6 +6,22 @@ const fabric = @import("fabric");
 const sources = @import("kernel_sources");
 const failure = @import("peer_failure.zig");
 const settings = @import("tp_settings.zig");
+const Fence = @import("fence.zig").Fence;
+const seam_failed = @import("pair_rows_layout.zig").seam_failed;
+
+const post_timeout_ms: u64 = 30_000;
+const peer_timeout_ms: u64 = 30_000;
+
+fn seam64(enc: *mtl.ComputeEncoder, fence: Fence, posted: mtl.SharedEvent, landed: mtl.SharedEvent, x: u64) void {
+    const cb = enc.commandBuffer();
+    const mode = enc.dispatchType();
+    fence.update(enc.*);
+    enc.end();
+    cb.signal(posted, x);
+    cb.waitFor(landed, x);
+    enc.* = cb.compute(mode);
+    fence.wait(enc.*);
+}
 
 pub const Settings = settings.Settings;
 pub const Ref = @import("exlr8_projection.zig").Ref;
@@ -92,11 +108,17 @@ pub const Pair = struct {
     peer: u32,
     /// One Mac, no link: `part` slots fold locally and every wait is a no-op.
     solo: bool = false,
+    /// Local host-copy relay for single-Mac multi-seam GPU testing of sumBf16 / gatherBf16.
+    loopback: bool = false,
     l: Layout,
     ep: *fabric.mcdma.Endpoint,
     rd: fabric.rdma.Rdma,
     win: []u8,
     wbuf: mtl.Buffer,
+    fence: Fence = undefined,
+    posted_ev: mtl.SharedEvent = undefined,
+    landed_ev: mtl.SharedEvent = undefined,
+    event_seams: std.atomic.Value(bool) = .init(false),
     add_rms: mtl.Pipeline,
     argmax_pipe: mtl.Pipeline,
     pick_pipe: mtl.Pipeline,
@@ -106,6 +128,7 @@ pub const Pair = struct {
     x: u64 = 0,
     bytes: []u32,
     queued: std.atomic.Value(u32) = .init(0),
+    queued64: std.atomic.Value(u64) = .init(0),
     thread: ?std.Thread = null,
     stop: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
@@ -122,12 +145,18 @@ pub const Pair = struct {
         const s = try settings.read(gpa, text);
         if (s.rank > 1 or s.links.len != 1) return error.PairTwoRanksOneLink;
         const lib = try gpa.dupeSentinel(u8, s.library, 0);
-        const ep = try fabric.mcdma.Endpoint.create(gpa, lib, .{ .rank = s.rank, .ranks = 2, .window_bytes = l.window(), .staging_bytes = 4 << 20, .links = s.links, .timeout_ns = 60 * std.time.ns_per_s, .connect_timeout_ns = 300 * std.time.ns_per_s });
+        const ep = try fabric.mcdma.Endpoint.create(gpa, lib, .{ .rank = s.rank, .ranks = 2, .window_bytes = l.window(), .staging_bytes = 16 << 20, .links = s.links, .timeout_ns = 60 * std.time.ns_per_s, .connect_timeout_ns = 300 * std.time.ns_per_s });
         errdefer ep.deinit();
         const rd = ep.rdma();
         const win = rd.window();
         const lib_m = try mtl.Library.fromSource(device, sources.core_pair, mtl.CompileOptions.mlx());
         defer lib_m.deinit();
+        const fence = try Fence.init(device);
+        errdefer fence.deinit();
+        const posted_ev = try device.sharedEvent();
+        errdefer posted_ev.deinit();
+        const landed_ev = try device.sharedEvent();
+        errdefer landed_ev.deinit();
         const p = try gpa.create(Pair);
         p.* = .{
             .benchmark_allocator = gpa,
@@ -139,6 +168,9 @@ pub const Pair = struct {
             .rd = rd,
             .win = win,
             .wbuf = try device.bufferNoCopy(win.ptr, win.len, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked),
+            .fence = fence,
+            .posted_ev = posted_ev,
+            .landed_ev = landed_ev,
             .add_rms = try mtl.Pipeline.init(device, lib_m, "pair_add_rms", false),
             .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_argmax", false),
             .pick_pipe = try mtl.Pipeline.init(device, lib_m, "pair_pick", false),
@@ -184,17 +216,70 @@ pub const Pair = struct {
         return if (p.solo) 1 else 2;
     }
 
+    /// Host-copy loopback Pair for single-Mac GPU verification of multi-seam sumBf16 / gatherBf16 command buffers.
+    pub fn initLoopback(gpa: std.mem.Allocator, device: mtl.Device, bytes: usize, rank: u32) !*Pair {
+        const l: Layout = .{ .slot = pages(bytes) };
+        const win = try std.heap.page_allocator.alloc(u8, l.window());
+        errdefer std.heap.page_allocator.free(win);
+        @memset(win, 0);
+        const lib_m = try mtl.Library.fromSource(device, sources.core_pair, mtl.CompileOptions.mlx());
+        defer lib_m.deinit();
+        const fence = try Fence.init(device);
+        errdefer fence.deinit();
+        const posted_ev = try device.sharedEvent();
+        errdefer posted_ev.deinit();
+        const landed_ev = try device.sharedEvent();
+        errdefer landed_ev.deinit();
+        const p = try gpa.create(Pair);
+        p.* = .{
+            .benchmark_allocator = gpa,
+            .rank = rank,
+            .peer = 1 - rank,
+            .loopback = true,
+            .l = l,
+            .ep = undefined,
+            .rd = undefined,
+            .win = win,
+            .wbuf = try device.bufferNoCopy(win.ptr, win.len, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked),
+            .fence = fence,
+            .posted_ev = posted_ev,
+            .landed_ev = landed_ev,
+            .add_rms = try mtl.Pipeline.init(device, lib_m, "pair_add_rms", false),
+            .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_argmax", false),
+            .pick_pipe = try mtl.Pipeline.init(device, lib_m, "pair_pick", false),
+            .sum_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_sum_bf16", false),
+            .gather_bf16 = try mtl.Pipeline.init(device, lib_m, "pair_gather_bf16", false),
+            .bytes = try gpa.alloc(u32, JOBS),
+        };
+        p.thread = try std.Thread.spawn(.{}, loopbackService, .{p});
+        return p;
+    }
+
     /// Rank 0 tells rank 1 it is done (its `next` returns null); then the sending thread and the link close.
     pub fn deinit(p: *Pair) void {
         if (p.solo) {
             p.wbuf.deinit();
+            if (p.benchmark_allocator) |a| a.free(p.bytes);
+        } else if (p.loopback) {
+            p.stop.store(true, .release);
+            if (p.thread) |t| t.join();
+            p.posted_ev.deinit();
+            p.landed_ev.deinit();
+            p.fence.deinit();
+            p.wbuf.deinit();
+            std.heap.page_allocator.free(p.win);
             if (p.benchmark_allocator) |a| a.free(p.bytes);
         } else {
             if (p.rank == 0 and !p.failed.load(.acquire)) p.send(0, &.{}) catch {};
             p.rd.flush() catch {};
             p.stop.store(true, .release);
             if (p.thread) |t| t.join();
+            p.posted_ev.deinit();
+            p.landed_ev.deinit();
+            p.fence.deinit();
+            p.wbuf.deinit();
             p.ep.deinit();
+            if (p.benchmark_allocator) |a| a.free(p.bytes);
         }
         if (p.benchmark_allocator) |a| if (p.benchmark_group) |b| a.free(b);
     }
@@ -218,11 +303,15 @@ pub const Pair = struct {
     }
 
     fn queue(p: *Pair, bytes: usize) u32 {
+        return @truncate(p.queue64(bytes));
+    }
+
+    fn queue64(p: *Pair, bytes: usize) u64 {
         p.x += 1;
-        const x: u32 = @truncate(p.x);
-        p.bytes[x % JOBS] = @intCast(bytes);
-        p.queued.store(x, .release);
-        return x;
+        p.bytes[@as(usize, @intCast(p.x % JOBS))] = @intCast(bytes);
+        p.queued.store(@truncate(p.x), .release);
+        p.queued64.store(p.x, .release);
+        return p.x;
     }
 
     /// After `part()` was written: send it, wait for the peer's, h += the parts (solo folds its own), y = rms(h) w.
@@ -278,46 +367,50 @@ pub const Pair = struct {
     }
 
 
-    /// After `part()` was written with `rows x width` fp32 partials: exchange and write `bf16(rank0 + rank1)` to `out`.
-    pub fn sumBf16(p: *Pair, e: mtl.ComputeEncoder, out: Ref, rows: u32, width: u32, stride: u32) void {
-        const x = p.queue(@as(usize, rows) * width * 4);
+    /// After `part()` was written with `rows x width` fp32 partials: exchange via SharedEvent seam and write `bf16(rank0 + rank1)` to `out`.
+    pub fn sumBf16(p: *Pair, e: *mtl.ComputeEncoder, out: Ref, rows: u32, width: u32, stride: u32) void {
+        const x64 = p.queue64(@as(usize, rows) * width * 4);
+        const x: u32 = @truncate(x64);
         if (p.solo) {
             e.setPipeline(p.sum_bf16);
             e.setValue(PairRows{ .width = width, .stride = stride, .rank = p.rank, .x = x, .eps = 0 }, 0);
-            e.setBuffer(p.wbuf, p.l.send(x), 1);
+            e.setBuffer(p.wbuf, p.l.send(x64), 1);
             e.setBuffer(out.buf, out.off, 2);
             e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
             return;
         }
+        p.event_seams.store(true, .release);
+        seam64(e, p.fence, p.posted_ev, p.landed_ev, x64);
         e.setPipeline(p.sum_bf16);
         e.setBuffer(p.wbuf, p.l.sync(), 0);
-        e.setBuffer(p.wbuf, p.l.flags() + FLAG, 1);
-        e.setValue(PairRows{ .width = width, .stride = stride, .rank = p.rank, .x = x, .eps = 0 }, 2);
-        e.setBuffer(p.wbuf, p.l.send(x), 3);
-        e.setBuffer(p.wbuf, p.l.recv(x), 4);
-        e.setBuffer(out.buf, out.off, 5);
+        e.setValue(PairRows{ .width = width, .stride = stride, .rank = p.rank, .x = x, .eps = 0 }, 1);
+        e.setBuffer(p.wbuf, p.l.send(x64), 2);
+        e.setBuffer(p.wbuf, p.l.recv(x64), 3);
+        e.setBuffer(out.buf, out.off, 4);
         e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
     }
 
     /// After `part()` was written with `rows x half_width` bf16 values (`half_width` even): gather [rank0, rank1] into `out`.
-    pub fn gatherBf16(p: *Pair, e: mtl.ComputeEncoder, out: Ref, rows: u32, half_width: u32, out_stride: u32) void {
+    pub fn gatherBf16(p: *Pair, e: *mtl.ComputeEncoder, out: Ref, rows: u32, half_width: u32, out_stride: u32) void {
         std.debug.assert(half_width % 2 == 0 and out_stride % 2 == 0);
-        const x = p.queue(@as(usize, rows) * half_width * 2);
+        const x64 = p.queue64(@as(usize, rows) * half_width * 2);
+        const x: u32 = @truncate(x64);
         if (p.solo) {
             e.setPipeline(p.gather_bf16);
             e.setValue(PairRows{ .width = half_width, .stride = out_stride, .rank = p.rank, .x = x, .eps = 0 }, 0);
-            e.setBuffer(p.wbuf, p.l.send(x), 1);
+            e.setBuffer(p.wbuf, p.l.send(x64), 1);
             e.setBuffer(out.buf, out.off, 2);
             e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
             return;
         }
+        p.event_seams.store(true, .release);
+        seam64(e, p.fence, p.posted_ev, p.landed_ev, x64);
         e.setPipeline(p.gather_bf16);
         e.setBuffer(p.wbuf, p.l.sync(), 0);
-        e.setBuffer(p.wbuf, p.l.flags() + FLAG, 1);
-        e.setValue(PairRows{ .width = half_width, .stride = out_stride, .rank = p.rank, .x = x, .eps = 0 }, 2);
-        e.setBuffer(p.wbuf, p.l.send(x), 3);
-        e.setBuffer(p.wbuf, p.l.recv(x), 4);
-        e.setBuffer(out.buf, out.off, 5);
+        e.setValue(PairRows{ .width = half_width, .stride = out_stride, .rank = p.rank, .x = x, .eps = 0 }, 1);
+        e.setBuffer(p.wbuf, p.l.send(x64), 2);
+        e.setBuffer(p.wbuf, p.l.recv(x64), 3);
+        e.setBuffer(out.buf, out.off, 4);
         e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
     }
 
@@ -399,28 +492,102 @@ pub const Pair = struct {
         }
     }
 
+    fn loopbackService(p: *Pair) void {
+        raise();
+        var next_x64: u64 = 1;
+        while (!p.stop.load(.acquire)) {
+            if (p.queued64.load(.acquire) < next_x64 or p.posted_ev.value() < next_x64) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const n = p.bytes[@as(usize, @intCast(next_x64 % JOBS))];
+            @memcpy(p.win[p.l.recv(next_x64)..][0..n], p.win[p.l.send(next_x64)..][0..n]);
+            @atomicStore(u64, p.word64(p.l.flags() + FLAG), next_x64, .release);
+            p.landed_ev.set(next_x64);
+            next_x64 += 1;
+        }
+    }
+
+    fn heartbeatAndProbe(p: *Pair, now: u64, beat_at: *u64, probe_at: *u64, completed_x: u64) void {
+        if (now -% probe_at.* >= 24_000) {
+            probe_at.* = now;
+            if (failure.poll(p, p.word64(p.l.flags() + FLAG), @truncate(completed_x))) |err|
+                std.log.err("pair rank {d}: peer lost: {s}", .{ p.rank, @errorName(err) });
+        }
+        if (!p.failed.load(.acquire) and (beat_at.* == 0 or now -% beat_at.* > beat_ms * ticks_per_ms)) {
+            beat_at.* = now;
+            p.beats += 1;
+            p.rd.signal(p.peer, p.l.flags() + BEAT, p.beats) catch |err| {
+                std.log.err("pair rank {d}: beat {d} failed: {s}", .{ p.rank, p.beats, @errorName(err) });
+                failure.note(p, err);
+            };
+        }
+    }
+
     /// Each exchange the GPU posts goes to the peer, then its flag; a failed link lands its own flags (no GPU hang).
     fn service(p: *Pair) void {
         raise();
         var next_x: u32 = 1;
+        var next_x64: u64 = 1;
         var idle: usize = 0;
         var beat_at: u64 = 0;
         var probe_at: u64 = 0;
+        var post_armed: u64 = 0;
         while (!p.stop.load(.acquire)) {
             const now = platform.c.mach_absolute_time();
-            if (now -% probe_at >= 24_000) {
-                probe_at = now;
-                if (failure.poll(p, p.word64(p.l.flags() + FLAG), next_x -% 1)) |err|
-                    std.log.err("pair rank {d}: peer lost: {s}", .{ p.rank, @errorName(err) });
-            }
-            if (!p.failed.load(.acquire) and (beat_at == 0 or now -% beat_at > beat_ms * ticks_per_ms)) {
-                beat_at = now;
-                p.beats += 1;
-                p.rd.signal(p.peer, p.l.flags() + BEAT, p.beats) catch |err| {
-                    std.log.err("pair rank {d}: beat {d} failed: {s}", .{ p.rank, p.beats, @errorName(err) });
+            p.heartbeatAndProbe(now, &beat_at, &probe_at, next_x64 - 1);
+
+            if (p.event_seams.load(.acquire)) {
+                if (p.queued64.load(.acquire) < next_x64) {
+                    post_armed = 0;
+                    idle += 1;
+                    if (idle > 1_000_000) {
+                        const ts: platform.c.timespec = .{ .sec = 0, .nsec = 20_000 };
+                        _ = platform.c.nanosleep(&ts, null);
+                    } else std.atomic.spinLoopHint();
+                    continue;
+                }
+                if (!p.failed.load(.acquire) and p.posted_ev.value() < next_x64) {
+                    if (post_armed == 0) post_armed = now;
+                    if (now -% post_armed > post_timeout_ms * ticks_per_ms) {
+                        std.log.err("pair rank {d}: GPU never reached seam {d} within {d} ms", .{ p.rank, next_x64, post_timeout_ms });
+                        failure.note(p, error.PairLinkFailed);
+                    } else {
+                        std.atomic.spinLoopHint();
+                        continue;
+                    }
+                }
+                post_armed = 0;
+                idle = 0;
+                const nb = p.bytes[@as(usize, @intCast(next_x64 % JOBS))];
+                if (!p.failed.load(.acquire)) p.ep.writeSignalFrom(p.peer, p.l.send(next_x64), p.l.recv(next_x64), nb, p.l.flags() + FLAG, next_x64) catch |err| {
+                    std.log.err("pair rank {d}: seam {d} relay failed: {s}", .{ p.rank, next_x64, @errorName(err) });
                     failure.note(p, err);
                 };
+                const t_peer = platform.c.mach_absolute_time();
+                while (!p.failed.load(.acquire) and @atomicLoad(u64, p.word64(p.l.flags() + FLAG), .acquire) < next_x64) {
+                    if (p.stop.load(.acquire)) return;
+                    const t_now = platform.c.mach_absolute_time();
+                    p.heartbeatAndProbe(t_now, &beat_at, &probe_at, next_x64 - 1);
+                    if (t_now -% t_peer > peer_timeout_ms * ticks_per_ms) {
+                        std.log.err("pair rank {d}: peer part for seam {d} did not land within {d} ms", .{ p.rank, next_x64, peer_timeout_ms });
+                        failure.note(p, error.PairPeerSilent);
+                        break;
+                    }
+                    std.atomic.spinLoopHint();
+                }
+                if (p.failed.load(.acquire)) {
+                    _ = @atomicRmw(u32, p.word32(p.l.sync() + 16 * 4), .Add, 1, .monotonic);
+                    @atomicStore(u64, p.word64(p.l.flags() + FLAG), next_x64, .release);
+                    p.landed_ev.set(seam_failed);
+                } else {
+                    p.landed_ev.set(next_x64);
+                }
+                next_x64 += 1;
+                next_x +%= 1;
+                continue;
             }
+
             const posted = @atomicLoad(u32, p.word32(p.l.sync()), .acquire);
             if (!reached(posted, next_x) or !reached(p.queued.load(.acquire), next_x)) {
                 idle += 1;
@@ -436,6 +603,7 @@ pub const Pair = struct {
                 failure.note(p, err);
             };
             if (p.failed.load(.acquire)) @atomicStore(u64, p.word64(p.l.flags() + FLAG), next_x, .release);
+            next_x64 += 1;
             next_x +%= 1;
         }
     }

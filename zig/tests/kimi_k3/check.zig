@@ -149,8 +149,8 @@ fn checkHead(g: *Gpu, gpa: std.mem.Allocator, io: std.Io, dir: []const u8, model
         headInputs(&sc, &cfg, rows);
         @memcpy(sc.ids.slice(u32, R), &ids);
         const cb = g.queue.commandBuffer();
-        const e = cb.compute(.serial);
-        k3.layer.head(ctx, e, &h, cfg.layers);
+        var e = cb.compute(.serial);
+        k3.layer.head(ctx, &e, &h, cfg.layers);
         g.k.greedy(e, sc.ref("logits"), sc.ref("tokens"), rows, cfg.vocab);
         g.k.embedRows(e, sc.ref("ids"), h.embed.ref, sc.ref("y"), R, cfg.hidden);
         e.end();

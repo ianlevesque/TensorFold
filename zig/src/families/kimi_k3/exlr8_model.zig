@@ -734,7 +734,7 @@ pub fn runRouted(
     k: *const kernels.Kernels,
     c: *const Config,
     pair: ?*Pair,
-    e: mtl.ComputeEncoder,
+    e: *mtl.ComputeEncoder,
     sc: *Scratch,
 ) !void {
     const solo = pair == null or pair.?.solo;
@@ -748,14 +748,14 @@ pub fn runRouted(
         const tw_sub = sc.ref("tw").at(@as(usize, r0) * c.topk * 4);
         const lat_sub = sc.ref("lat").at(@as(usize, r0) * c.latent * 2);
 
-        k.plan(e, tids_sub, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("where"), .{
+        k.plan(e.*, tids_sub, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("where"), .{
             .pairs = pairs_n,
             .experts = c.experts,
             .first = lx.first_e,
             .last = lx.last_e,
         });
         k.exlr8MoeJobs(
-            e,
+            e.*,
             sc.ref("slots"),
             sc.ref("nslots"),
             sc.ref("pairs"),
@@ -781,7 +781,7 @@ pub fn runRouted(
         );
         try op.encodeRotate(
             &rt.pipes,
-            e,
+            e.*,
             .{ .buf = lat_sub.buf, .off = lat_sub.off },
             lx.routed_signs,
             lx.routed_halves,
@@ -793,7 +793,7 @@ pub fn runRouted(
         );
         try op.encodeProjectIndirect(
             &rt.pipes,
-            e,
+            e.*,
             .{ .buf = rt.rot_lat },
             .{
                 .weights = lx.routed_weights,
@@ -814,7 +814,7 @@ pub fn runRouted(
             .{ .buf = rt.dispatch, .off = 0 },
         );
         k.situMul(
-            e,
+            e.*,
             .{ .buf = rt.gu_buf },
             .{ .buf = rt.act_buf },
             sc.ref("where"),
@@ -823,7 +823,7 @@ pub fn runRouted(
         );
         try op.encodeRotate(
             &rt.pipes,
-            e,
+            e.*,
             .{ .buf = rt.act_buf },
             lx.routed_signs,
             lx.routed_halves,
@@ -842,7 +842,7 @@ pub fn runRouted(
         );
         try op.encodeProjectIndirect(
             &rt.pipes,
-            e,
+            e.*,
             .{ .buf = rt.rot_act },
             .{
                 .weights = lx.routed_weights,
@@ -871,7 +871,7 @@ pub fn runRouted(
         };
         try op.encodeCombine(
             &rt.pipes,
-            e,
+            e.*,
             .{ .buf = rt.z_buf },
             .{ .buf = rt.wts16 },
             .{ .buf = rt.sv16 },
@@ -900,7 +900,7 @@ pub fn runShared(
     k: *const kernels.Kernels,
     c: *const Config,
     pair: ?*Pair,
-    e: mtl.ComputeEncoder,
+    e: *mtl.ComputeEncoder,
     sc: *Scratch,
 ) !void {
     const solo = pair == null or pair.?.solo;
@@ -908,7 +908,7 @@ pub fn runShared(
     const hidden_blocks: usize = c.hidden / 128; // 56
     try op.encodeRotate(
         &rt.pipes,
-        e,
+        e.*,
         .{ .buf = sc.xin },
         lx.shared_signs,
         lx.shared_halves,
@@ -920,7 +920,7 @@ pub fn runShared(
     );
     try op.encodeProject(
         &rt.pipes,
-        e,
+        e.*,
         .{ .buf = rt.sh_rot_in },
         .{
             .weights = lx.shared_weights,
@@ -939,7 +939,7 @@ pub fn runShared(
         null,
     );
     k.situMul(
-        e,
+        e.*,
         .{ .buf = rt.sh_gu },
         .{ .buf = rt.sh_act },
         .{ .buf = rt.dummy_where },
@@ -948,7 +948,7 @@ pub fn runShared(
     );
     try op.encodeRotate(
         &rt.pipes,
-        e,
+        e.*,
         .{ .buf = rt.sh_act },
         lx.shared_signs,
         lx.shared_halves,
@@ -960,7 +960,7 @@ pub fn runShared(
     );
     try op.encodeProject(
         &rt.pipes,
-        e,
+        e.*,
         .{ .buf = rt.sh_rot_act },
         .{
             .weights = lx.shared_weights,
@@ -981,7 +981,7 @@ pub fn runShared(
     const y_out: op.Ref = if (solo) .{ .buf = sc.sh } else pair.?.part();
     try op.encodeCombine(
         &rt.pipes,
-        e,
+        e.*,
         .{ .buf = rt.sh_z },
         .{ .buf = rt.sh_ones },
         .{ .buf = lx.shared_sv_buf },

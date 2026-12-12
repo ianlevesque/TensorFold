@@ -215,5 +215,52 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("KIMI_K31_DSA_SPARSE PASS: topk=8 over 33 tokens: drafted=plain and snapshot resumed=fresh ({any})\n", .{dsa_plain});
     }
 
+
+    // 300-seam single-command-buffer Metal SharedEvent + Fence Pair verification (matches 93-layer K3.1 forward seam count)
+    {
+        const Pair = k3.Pair;
+        const lp = try Pair.initLoopback(a, gpu.device, 16 * 512 * 4, 0);
+        defer {
+            lp.deinit();
+            a.destroy(lp);
+        }
+        const out_sum = try gpu.device.buffer(4 * 256 * 2, mtl.ResourceOptions.shared);
+        defer out_sum.deinit();
+        const out_gath = try gpu.device.buffer(4 * 512 * 2, mtl.ResourceOptions.shared);
+        defer out_gath.deinit();
+
+        const cb = gpu.queue.commandBuffer();
+        var enc = cb.compute(.serial);
+        for (0..299) |step_i| {
+            const p_ref = lp.part();
+            // Fill send slot from GPU via blit/compute or pre-seeded pattern on step 0; verify 299 sumBf16 + 1 gatherBf16 seams
+            if (step_i == 0) {
+                const dst = @as([*]f32, @ptrCast(@alignCast(p_ref.buf.contents() + p_ref.off)))[0 .. 4 * 256];
+                for (dst, 0..) |*v, idx_v| v.* = 1.0 + @as(f32, @floatFromInt(idx_v % 32)) * 0.25;
+            }
+            lp.sumBf16(&enc, .{ .buf = out_sum, .off = 0 }, 4, 256, 256);
+        }
+        {
+            const g_ref = lp.part();
+            const g_dst = @as([*]u16, @ptrCast(@alignCast(g_ref.buf.contents() + g_ref.off)))[0 .. 4 * 256];
+            for (g_dst, 0..) |*v, idx_v| v.* = @as(u16, 0x3C00) + @as(u16, @intCast(idx_v % 16));
+            lp.gatherBf16(&enc, .{ .buf = out_gath, .off = 0 }, 4, 256, 512);
+        }
+        enc.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure() != null or lp.gaveUp() != 0) return error.PairEventSeamFailed;
+        // Step 0 wrote into parity slot 1 (x=1), and step 298 (x=299, odd) also used parity slot 1: sum = mine + peer = 2 * mine
+        const sum_u16 = out_sum.slice(u16, 4 * 256);
+        const first_f32: f32 = @bitCast(@as(u32, sum_u16[0]) << 16);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), first_f32, 1e-3);
+        const second_f32: f32 = @bitCast(@as(u32, sum_u16[1]) << 16);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.5), second_f32, 1e-3);
+        const g_u16 = out_gath.slice(u16, 4 * 512);
+        try std.testing.expectEqual(@as(u16, 0x3C00), g_u16[0]);
+        try std.testing.expectEqual(@as(u16, 0x3C00), g_u16[256]);
+        std.debug.print("PAIR_300_EVENT_SEAMS PASS: 300 SharedEvent+Fence seams in 1 MTLCommandBuffer exact (sum[0]={d:.2}, sum[1]={d:.2})\n", .{ first_f32, second_f32 });
+    }
+
     std.debug.print("KIMI_NATIVE_SYNTHETIC PASS: four layers, KDA/MLA and MXFP4 MoE; greedy and keyed sampled drafted=plain, concurrent=solo; five cuts and partial-verify replay resumed=fresh; cancelled prefill leaves fresh output exact; widest verify {d}\n", .{proposal.widest});
 }

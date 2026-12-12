@@ -22,3 +22,5 @@ pub const follow = @import("follow.zig");
 test {
     std.testing.refAllDecls(@This());
 }
+
+pub const Pair = @import("core").pair.Pair;
