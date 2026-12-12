@@ -304,10 +304,10 @@ pub fn main(init: std.process.Init) !void {
         const lut_f16 = op_pipes.pmcgx_lut.slice(f16, 1048576 * 2);
         var non_zero: usize = 0;
         for ([_]usize{ 0, 1, 7, 1023, 65535, 524287, 1048575 }) |st_idx| {
-            const p0: f32 = @floatCast(lut_f16[2 * st_idx]);
-            const p1: f32 = @floatCast(lut_f16[2 * st_idx + 1]);
-            try std.testing.expect(std.math.isFinite(p0) and std.math.isFinite(p1));
-            if (p0 != 0 or p1 != 0) non_zero += 1;
+            const lut_v0: f32 = @floatCast(lut_f16[2 * st_idx]);
+            const lut_v1: f32 = @floatCast(lut_f16[2 * st_idx + 1]);
+            try std.testing.expect(std.math.isFinite(lut_v0) and std.math.isFinite(lut_v1));
+            if (lut_v0 != 0 or lut_v1 != 0) non_zero += 1;
         }
         try std.testing.expect(non_zero >= 6);
 

@@ -26,7 +26,7 @@ pub const Slot = struct {
 };
 
 const dspark_prior = [_]f64{ 0.78, 0.72, 0.68, 0.64, 0.60, 0.56, 0.52 };
-const dspark_window_costs = [_]lanes.Cost{
+const dspark_window_costs = [_]lanes.config.Cost{
     .{ .width = 1, .ms = 110.0 },
     .{ .width = 2, .ms = 112.0 },
     .{ .width = 3, .ms = 114.0 },
