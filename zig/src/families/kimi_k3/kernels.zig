@@ -58,8 +58,8 @@ pub const Exlr8PromptJobsArgs = extern struct {
     nax_m_base: u32,
     routed_scale: f32,
     small_m_base: u32,
-    pad0: u32 = 0,
-    pad1: u32 = 0,
+    nax_down_cap: u32,
+    wide_m_base: u32,
 };
 pub const SituArgs = extern struct { rows: u32, N: u32, check_where: u32, z_cols: u32, beta: f32, lin: f32 };
 pub const SituRotateArgs = extern struct {

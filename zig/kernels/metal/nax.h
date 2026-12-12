@@ -61,6 +61,32 @@ inline void frag_put_in(thread const frag<float>& f, device O* p, int ld, int r,
   }
 }
 
+// acc_frag += (a0 | a1) * (b0 | b1)^T: one 16x16x32 multiply-accumulate on the M5 tensor unit (2 K-tiles in 1 op!).
+template <bool TA, bool TB, typename C, typename A, typename B>
+inline void mma_16x16x32(thread frag<C>& acc_frag, thread const frag<A>& a0, thread const frag<A>& a1,
+                         thread const frag<B>& b0, thread const frag<B>& b1) {
+  using namespace mpp::tensor_ops;
+  constexpr auto shape = matmul2d_descriptor(16, 16, 32, TA, TB, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<A, B, C>();
+  auto right = op.template get_right_input_cooperative_tensor<A, B, C>();
+  auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
+                                                            metal::remove_addrspace_t<decltype(right)>, C>();
+  TF_UNROLL
+  for (short e = 0; e < 8; e++) {
+    left[e] = a0[e];
+    left[8 + e] = a1[e];
+    right[e] = b0[e];
+    right[8 + e] = b1[e];
+    acc[e] = acc_frag[e];
+  }
+  op.run(left, right, acc);
+  TF_UNROLL
+  for (short e = 0; e < 8; e++) {
+    acc_frag[e] = acc[e];
+  }
+}
+
 // (lo | hi) += a * (b0 | b1): one 16x32x16 multiply-accumulate on the tensor unit, relaxed precision as MLX asks.
 template <bool TA, bool TB, typename C, typename A, typename B>
 inline void mma_16x32(thread frag<C>& lo, thread frag<C>& hi, thread const frag<A>& a, thread const frag<B>& b0,

@@ -292,11 +292,12 @@ struct K3Exlr8PromptJobsArgs {
   uint first_e, last_e, one_gu_cap, one_down_cap;
   uint small_gu_cap, small_down_cap, nax_gu_cap, nax_m_base;
   float routed_scale;
-  uint small_m_base, pad0, pad1;
+  uint small_m_base, nax_down_cap, wide_m_base;
 };
 
-// Full-window EXLR8 routed job builder (up to 1024 rows x topk 16): O(total_picks) parallel atomic histogram + 3 buckets:
-// Bucket 0 (1 row -> tf_exlr8_project_1), Bucket 1 (2..4 rows -> tf_exlr8_project_4), Bucket 2 (5..32 rows -> tf_exlr8_prompt_nax).
+// Full-window EXLR8 routed job builder (up to 1024 rows x topk 16): O(total_picks) parallel atomic histogram + 4 buckets:
+// Bucket 0 (1 row -> tf_exlr8_project_1), Bucket 1 (2..16 rows -> tf_exlr8_prompt_nax16),
+// Bucket 2 (17..32 rows -> tf_exlr8_prompt_nax), Bucket 3 (33+ rows -> tf_exlr8_prompt_nax64).
 kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], device const float* tw [[buffer(1)]],
                                      device const K3Exlr8ExpertDesc* ex [[buffer(2)]],
                                      constant K3Exlr8PromptJobsArgs& a [[buffer(3)]], device uint* where [[buffer(4)]],
@@ -309,6 +310,7 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
   threadgroup ushort one_off[1025];
   threadgroup ushort small_off[1025];
   threadgroup ushort nax_off[1025];
+  threadgroup ushort wide_off[1025];
   const uint total_picks = a.rows * a.topk;
   const uint local_n = a.last_e - a.first_e;
   const uint loc = 128u * a.halves;
@@ -340,18 +342,21 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
   if (t < local_n) {
     const uint n = atomic_load_explicit(&e_cnt[t], memory_order_relaxed);
     one_off[t + 1] = ushort(n == 1u ? 1u : 0u);
-    small_off[t + 1] = ushort((n >= 2u && n <= 4u) ? 1u : 0u);
-    nax_off[t + 1] = ushort(n >= 5u ? (n + 31u) / 32u : 0u);
+    small_off[t + 1] = ushort((n >= 2u && n <= 16u) ? 1u : 0u);
+    nax_off[t + 1] = ushort((n >= 17u && n <= 32u) ? 1u : 0u);
+    wide_off[t + 1] = ushort(n >= 33u ? (n + 63u) / 64u : 0u);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (t == 0) {
     one_off[0] = 0;
     small_off[0] = 0;
     nax_off[0] = 0;
+    wide_off[0] = 0;
     for (uint le = 0; le < local_n; ++le) {
       one_off[le + 1] = ushort(uint(one_off[le + 1]) + uint(one_off[le]));
       small_off[le + 1] = ushort(uint(small_off[le + 1]) + uint(small_off[le]));
       nax_off[le + 1] = ushort(uint(nax_off[le + 1]) + uint(nax_off[le]));
+      wide_off[le + 1] = ushort(uint(wide_off[le + 1]) + uint(wide_off[le]));
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -367,15 +372,19 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
       const uint gm = uint(one_off[le]) * 2u;
       members[gm] = (r << 16) | p;
       members[gm + 1u] = (p << 16) | p;
-    } else if (n <= 4u) {
-      const uint gm = a.small_m_base + uint(small_off[le]) * 8u;
+    } else if (n <= 16u) {
+      const uint gm = a.small_m_base + uint(small_off[le]) * 32u;
       members[gm + idx] = (r << 16) | p;
-      members[gm + 4u + idx] = (p << 16) | p;
+      members[gm + 16u + idx] = (p << 16) | p;
+    } else if (n <= 32u) {
+      const uint gm = a.nax_m_base + uint(nax_off[le]) * 64u;
+      members[gm + idx] = (r << 16) | p;
+      members[gm + 32u + idx] = (p << 16) | p;
     } else {
-      const uint n0 = uint(nax_off[le]);
-      const uint m = a.nax_m_base + (n0 + idx / 32u) * 64u + (idx % 32u);
+      const uint w0 = uint(wide_off[le]);
+      const uint m = a.wide_m_base + (w0 + idx / 64u) * 128u + (idx % 64u);
       members[m] = (r << 16) | p;
-      members[m + 32u] = (p << 16) | p;
+      members[m + 64u] = (p << 16) | p;
     }
   }
 
@@ -383,13 +392,15 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
   const uint small_down_base = small_gu_base + a.small_gu_cap;
   const uint nax_gu_base = small_down_base + a.small_down_cap;
   const uint nax_down_base = nax_gu_base + a.nax_gu_cap;
+  const uint wide_gu_base = nax_down_base + a.nax_down_cap;
+  const uint wide_down_base = wide_gu_base + a.nax_gu_cap;
 
   if (t < local_n) {
     const uint n = atomic_load_explicit(&e_cnt[t], memory_order_relaxed);
+    device const K3Exlr8ExpertDesc& d = ex[t];
     if (n == 1u) {
       const uint o0 = uint(one_off[t]);
       const uint gm = o0 * 2u, dm = gm + 1u;
-      device const K3Exlr8ExpertDesc& d = ex[t];
       for (uint h = 0; h < a.halves; ++h) {
         const uint c = 128u * h;
         jobs[o0 * 2u * a.halves + 2u * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, 1u};
@@ -398,10 +409,9 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
       for (uint ob = 0; ob < a.latent_blocks; ++ob) {
         jobs[a.one_gu_cap + o0 * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128u * ob, 1, dm, 1u};
       }
-    } else if (n >= 2u && n <= 4u) {
+    } else if (n >= 2u && n <= 16u) {
       const uint s0 = uint(small_off[t]);
-      const uint gm = a.small_m_base + s0 * 8u, dm = gm + 4u;
-      device const K3Exlr8ExpertDesc& d = ex[t];
+      const uint gm = a.small_m_base + s0 * 32u, dm = gm + 16u;
       for (uint h = 0; h < a.halves; ++h) {
         const uint c = 128u * h;
         jobs[small_gu_base + s0 * 2u * a.halves + 2u * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, n};
@@ -410,20 +420,30 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
       for (uint ob = 0; ob < a.latent_blocks; ++ob) {
         jobs[small_down_base + s0 * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128u * ob, 1, dm, n};
       }
-    } else if (n >= 5u) {
-      const uint n0 = uint(nax_off[t]), n1 = uint(nax_off[t + 1]);
-      device const K3Exlr8ExpertDesc& d = ex[t];
-      const uint tiles = n1 - n0;
+    } else if (n >= 17u && n <= 32u) {
+      const uint n0 = uint(nax_off[t]);
+      const uint gm = a.nax_m_base + n0 * 64u, dm = gm + 32u;
+      for (uint h = 0; h < a.halves; ++h) {
+        const uint c = 128u * h;
+        jobs[nax_gu_base + n0 * 2u * a.halves + 2u * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, n};
+        jobs[nax_gu_base + n0 * 2u * a.halves + 2u * h + 1u] = K3Exlr8Job{d.up_k[h], a.latent_blocks, d.up_base[h], d.up_block[h], d.up_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, loc + c, 0, gm, n};
+      }
+      for (uint ob = 0; ob < a.latent_blocks; ++ob) {
+        jobs[nax_down_base + n0 * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128u * ob, 1, dm, n};
+      }
+    } else if (n >= 33u) {
+      const uint w0 = uint(wide_off[t]), w1 = uint(wide_off[t + 1]);
+      const uint tiles = w1 - w0;
       for (uint i = 0; i < tiles; ++i) {
-        const uint tile = n0 + i, tc = min(32u, n - 32u * i);
-        const uint gm = a.nax_m_base + tile * 64u, dm = gm + 32u;
+        const uint tile = w0 + i, tc = min(64u, n - 64u * i);
+        const uint gm = a.wide_m_base + tile * 128u, dm = gm + 64u;
         for (uint h = 0; h < a.halves; ++h) {
           const uint c = 128u * h;
-          jobs[nax_gu_base + tile * 2u * a.halves + 2u * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, tc};
-          jobs[nax_gu_base + tile * 2u * a.halves + 2u * h + 1u] = K3Exlr8Job{d.up_k[h], a.latent_blocks, d.up_base[h], d.up_block[h], d.up_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, loc + c, 0, gm, tc};
+          jobs[wide_gu_base + tile * 2u * a.halves + 2u * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, tc};
+          jobs[wide_gu_base + tile * 2u * a.halves + 2u * h + 1u] = K3Exlr8Job{d.up_k[h], a.latent_blocks, d.up_base[h], d.up_block[h], d.up_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, loc + c, 0, gm, tc};
         }
         for (uint ob = 0; ob < a.latent_blocks; ++ob) {
-          jobs[nax_down_base + tile * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128u * ob, 1, dm, tc};
+          jobs[wide_down_base + tile * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128u * ob, 1, dm, tc};
         }
       }
     }
@@ -433,12 +453,15 @@ kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], devi
     const uint one_total = uint(one_off[local_n]);
     const uint small_total = uint(small_off[local_n]);
     const uint nax_total = uint(nax_off[local_n]);
+    const uint wide_total = uint(wide_off[local_n]);
     dispatch[0] = one_total * 2u * a.halves, dispatch[1] = 1u, dispatch[2] = 1u, dispatch[3] = 0u;
     dispatch[4] = one_total * a.latent_blocks, dispatch[5] = 1u, dispatch[6] = 1u, dispatch[7] = 0u;
     dispatch[8] = small_total * 2u * a.halves, dispatch[9] = 1u, dispatch[10] = 1u, dispatch[11] = 0u;
     dispatch[12] = small_total * a.latent_blocks, dispatch[13] = 1u, dispatch[14] = 1u, dispatch[15] = 0u;
     dispatch[16] = nax_total * 2u * a.halves, dispatch[17] = 1u, dispatch[18] = 1u, dispatch[19] = 0u;
     dispatch[20] = nax_total * a.latent_blocks, dispatch[21] = 1u, dispatch[22] = 1u, dispatch[23] = 0u;
+    dispatch[24] = wide_total * 2u * a.halves, dispatch[25] = 1u, dispatch[26] = 1u, dispatch[27] = 0u;
+    dispatch[28] = wide_total * a.latent_blocks, dispatch[29] = 1u, dispatch[30] = 1u, dispatch[31] = 0u;
   }
 }
 

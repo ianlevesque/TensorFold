@@ -21,15 +21,19 @@ const Proj = ex.experts.Proj;
 pub const max_sub_rows: u32 = 1;
 pub const one_max_experts: u32 = 1024;
 pub const small_max_experts: u32 = 1024;
-pub const nax_max_tiles: u32 = 4096;
+pub const nax_max_tiles: u32 = 2048;
+pub const wide_max_tiles: u32 = 2048;
 pub const one_gu_cap: u32 = one_max_experts * 48; // 24 gate + 24 up jobs per 1-row expert
 pub const one_down_cap: u32 = one_max_experts * 28; // 28 output-block jobs per 1-row expert
-pub const small_gu_cap: u32 = small_max_experts * 48; // 24 gate + 24 up jobs per 2..4-row tail expert
-pub const small_down_cap: u32 = small_max_experts * 28; // 28 output-block jobs per 2..4-row tail expert
-pub const nax_gu_cap: u32 = nax_max_tiles * 48; // 24 gate + 24 up jobs per 5..32-row NAX tile
-pub const nax_down_cap: u32 = nax_max_tiles * 28; // 28 output-block jobs per 5..32-row NAX tile
+pub const small_gu_cap: u32 = small_max_experts * 48; // 24 gate + 24 up jobs per 2..16-row NAX16 expert
+pub const small_down_cap: u32 = small_max_experts * 28; // 28 output-block jobs per 2..16-row NAX16 expert
+pub const nax_gu_cap: u32 = nax_max_tiles * 48; // 24 gate + 24 up jobs per 17..32-row NAX32 tile
+pub const nax_down_cap: u32 = nax_max_tiles * 28; // 28 output-block jobs per 17..32-row NAX32 tile
+pub const wide_gu_cap: u32 = wide_max_tiles * 48; // 24 gate + 24 up jobs per 33..64-row NAX64 tile
+pub const wide_down_cap: u32 = wide_max_tiles * 28; // 28 output-block jobs per 33..64-row NAX64 tile
 pub const small_m_base: u32 = one_max_experts * 2;
-pub const nax_m_base: u32 = small_m_base + small_max_experts * 8;
+pub const nax_m_base: u32 = small_m_base + small_max_experts * 32;
+pub const wide_m_base: u32 = nax_m_base + nax_max_tiles * 64;
 pub const gu_job_cap: u32 = one_gu_cap;
 pub const down_job_cap: u32 = one_down_cap;
 
@@ -153,8 +157,8 @@ pub const Exlr8Runtime = struct {
         var rt: Exlr8Runtime = undefined;
         rt.pipes = pipes;
         rt.prompt_pipes = prompt_pipes;
-        const total_jobs: usize = one_gu_cap + one_down_cap + small_gu_cap + small_down_cap + nax_gu_cap + nax_down_cap;
-        const total_members: usize = nax_m_base + @as(usize, nax_max_tiles) * 64;
+        const total_jobs: usize = one_gu_cap + one_down_cap + small_gu_cap + small_down_cap + nax_gu_cap + nax_down_cap + wide_gu_cap + wide_down_cap;
+        const total_members: usize = wide_m_base + @as(usize, wide_max_tiles) * 128;
         const sizes = .{
             .{ "jobs", total_jobs * @sizeOf(op.Job) },
             .{ "members", total_members * 4 },
@@ -895,6 +899,8 @@ fn encodeRoutedLocal(
                 .nax_m_base = nax_m_base,
                 .routed_scale = c.routed_scale,
                 .small_m_base = small_m_base,
+                .nax_down_cap = nax_down_cap,
+                .wide_m_base = wide_m_base,
             },
             sc.ref("where"),
             .{ .buf = rt.jobs },
@@ -920,6 +926,8 @@ fn encodeRoutedLocal(
         const small_down_off: usize = @as(usize, one_gu_cap + one_down_cap + small_gu_cap) * @sizeOf(op.Job);
         const nax_gu_off: usize = @as(usize, one_gu_cap + one_down_cap + small_gu_cap + small_down_cap) * @sizeOf(op.Job);
         const nax_down_off: usize = @as(usize, one_gu_cap + one_down_cap + small_gu_cap + small_down_cap + nax_gu_cap) * @sizeOf(op.Job);
+        const wide_gu_off: usize = @as(usize, one_gu_cap + one_down_cap + small_gu_cap + small_down_cap + nax_gu_cap + nax_down_cap) * @sizeOf(op.Job);
+        const wide_down_off: usize = @as(usize, one_gu_cap + one_down_cap + small_gu_cap + small_down_cap + nax_gu_cap + nax_down_cap + wide_gu_cap) * @sizeOf(op.Job);
         try op.encodeProjectIndirect(
             &rt.pipes,
             e,
@@ -942,8 +950,8 @@ fn encodeRoutedLocal(
             .{ .buf = rt.members },
             .{ .buf = rt.dispatch, .off = 0 },
         );
-        try op.encodeProjectIndirect(
-            &rt.pipes,
+        pp.encodeNax16Indirect(
+            &rt.prompt_pipes,
             e,
             .{ .buf = rt.rot_lat },
             .{
@@ -955,17 +963,15 @@ fn encodeRoutedLocal(
                 .jobs_off = small_gu_off,
                 .count = small_gu_cap,
                 .blocks = latent_blocks,
-                .sets = 1,
             },
             .{ .buf = rt.gu_buf },
-            4,
             c.latent,
             2 * c.moe_inter,
             false,
             .{ .buf = rt.members },
             .{ .buf = rt.dispatch, .off = 32 },
         );
-        if (rn >= 5) {
+        if (rn >= 17) {
             pp.encodeNaxIndirect(
                 &rt.prompt_pipes,
                 e,
@@ -986,6 +992,29 @@ fn encodeRoutedLocal(
                 false,
                 .{ .buf = rt.members },
                 .{ .buf = rt.dispatch, .off = 64 },
+            );
+        }
+        if (rn >= 33) {
+            pp.encodeNax64Indirect(
+                &rt.prompt_pipes,
+                e,
+                .{ .buf = rt.rot_lat },
+                .{
+                    .weights = lx.routed_weights,
+                    .bases = lx.routed_bases,
+                    .halves = lx.routed_halves,
+                    .signs = lx.routed_signs,
+                    .jobs = rt.jobs,
+                    .jobs_off = wide_gu_off,
+                    .count = wide_gu_cap,
+                    .blocks = latent_blocks,
+                },
+                .{ .buf = rt.gu_buf },
+                c.latent,
+                2 * c.moe_inter,
+                false,
+                .{ .buf = rt.members },
+                .{ .buf = rt.dispatch, .off = 96 },
             );
         }
         k.situRotate(
@@ -1029,8 +1058,8 @@ fn encodeRoutedLocal(
             .{ .buf = rt.members },
             .{ .buf = rt.dispatch, .off = 16 },
         );
-        try op.encodeProjectIndirect(
-            &rt.pipes,
+        pp.encodeNax16Indirect(
+            &rt.prompt_pipes,
             e,
             .{ .buf = rt.rot_act },
             .{
@@ -1042,17 +1071,15 @@ fn encodeRoutedLocal(
                 .jobs_off = small_down_off,
                 .count = small_down_cap,
                 .blocks = halves,
-                .sets = 1,
             },
             .{ .buf = rt.z_buf },
-            4,
             c.moe_inter,
             c.latent,
             true,
             .{ .buf = rt.members },
             .{ .buf = rt.dispatch, .off = 48 },
         );
-        if (rn >= 5) {
+        if (rn >= 17) {
             pp.encodeNaxIndirect(
                 &rt.prompt_pipes,
                 e,
@@ -1073,6 +1100,29 @@ fn encodeRoutedLocal(
                 true,
                 .{ .buf = rt.members },
                 .{ .buf = rt.dispatch, .off = 80 },
+            );
+        }
+        if (rn >= 33) {
+            pp.encodeNax64Indirect(
+                &rt.prompt_pipes,
+                e,
+                .{ .buf = rt.rot_act },
+                .{
+                    .weights = lx.routed_weights,
+                    .bases = lx.routed_bases,
+                    .halves = lx.routed_halves,
+                    .signs = lx.routed_signs,
+                    .jobs = rt.jobs,
+                    .jobs_off = wide_down_off,
+                    .count = wide_down_cap,
+                    .blocks = halves,
+                },
+                .{ .buf = rt.z_buf },
+                c.moe_inter,
+                c.latent,
+                true,
+                .{ .buf = rt.members },
+                .{ .buf = rt.dispatch, .off = 112 },
             );
         }
     }
@@ -1148,7 +1198,7 @@ fn encodeSharedLocal(
         .count = 2 * lx.local_sh_halves,
         .blocks = hidden_blocks,
     };
-    if (sc.rows >= 8) {
+    if (sc.rows >= 2) {
         try pp.encodeNax(&rt.prompt_pipes, e, .{ .buf = rt.sh_rot_in }, gu_tables, .{ .buf = rt.sh_gu }, sc.rows, c.hidden, 2 * sh_inter, false, null);
     } else {
         try op.encodeProject(&rt.pipes, e, .{ .buf = rt.sh_rot_in }, gu_tables, .{ .buf = rt.sh_gu }, sc.rows, c.hidden, 2 * sh_inter, false, null);
@@ -1181,7 +1231,7 @@ fn encodeSharedLocal(
         .count = hidden_blocks,
         .blocks = lx.local_sh_halves,
     };
-    if (sc.rows >= 8) {
+    if (sc.rows >= 2) {
         try pp.encodeNax(&rt.prompt_pipes, e, .{ .buf = rt.sh_rot_act }, down_tables, .{ .buf = rt.sh_z }, sc.rows, sh_inter, c.hidden, true, null);
     } else {
         try op.encodeProject(&rt.pipes, e, .{ .buf = rt.sh_rot_act }, down_tables, .{ .buf = rt.sh_z }, sc.rows, sh_inter, c.hidden, true, null);

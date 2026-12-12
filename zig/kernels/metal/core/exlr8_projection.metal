@@ -83,10 +83,9 @@ inline void tf_exlr8_store(device uchar* y, ulong at, float v, uint f32) {
   else reinterpret_cast<device bfloat*>(y)[at] = bfloat(v);
 }
 
-// K=0 carries generic v4; K=1 specializes pmcgx E4M3; K=5 specializes pmul1x-f16 (0x10700u); K=2..4 keep legacy mcg.
+// K=0 carries generic v4; K=1 specializes pmcgx E4M3; K=5 specializes pmul1x-f16 (0x10700u) as exact [-510,510] half integers; K=2..4 keep legacy mcg.
 template <uint K> struct TfExlr8Weight { using Type = half; };
 template <> struct TfExlr8Weight<0> { using Type = float; };
-template <> struct TfExlr8Weight<5> { using Type = float; };
 struct TfExlr8Lane { uint i0, i1, i2, off, h; };
 inline TfExlr8Lane tf_exlr8_lane(uint tag, uint lane) {
   const uint h = tf_exlr8_v4_halves(tag), n = 4u * h, s = tf_exlr8_v4_start(tag, lane), i0 = s >> 5;
@@ -97,11 +96,22 @@ inline uint3 tf_exlr8_job_words(const device uint* tile, uint lane, TfExlr8Lane 
   if constexpr (K >= 2 && K <= 4) return tf_exlr8_words<K>(tile, lane);
   else return uint3(tile[L.i0], tile[L.i1], tile[L.i2]);
 }
+// Pure-register pmul1x-f16 integer pair in [-510, +510] (100% exact in IEEE-754 half; 0 memory traffic, 0 branches).
+inline half2 tf_e8_pmul1x_int_pair(uint st) {
+  const uint x = st * 0x13755EC1u;
+  const uint y = st * 0xF8D9B559u;
+  const uint sx = (x & 0x00FF00FFu) + ((x >> 8) & 0x00FF00FFu);
+  const uint sy = (y & 0x00FF00FFu) + ((y >> 8) & 0x00FF00FFu);
+  const int s0 = int((sx & 0xFFFFu) + (sy >> 16)) - 510;
+  const int s1 = int((sx >> 16) + (sy & 0xFFFFu)) - 510;
+  return half2(half(s0), half(s1));
+}
 template <uint K>
 inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L,
                                 thread typename TfExlr8Weight<K>::Type (&w)[8],
                                 const device half2* pmcgx_lut = nullptr,
                                 const device short2* pmul1x_lut = nullptr) {
+  (void)pmul1x_lut;
   if constexpr (K >= 2 && K <= 4) tf_exlr8_unpack<K>(t, lane, w);
   else if constexpr (K == 1) {
     const ulong hi = (ulong(t.x) << 32) | t.y;
@@ -116,15 +126,19 @@ inline void tf_exlr8_job_unpack(uint3 t, uint lane, uint tag, TfExlr8Lane L,
   } else if constexpr (K == 5) {
     const ulong hi = (ulong(t.x) << 32) | t.y;
     const ulong bits = L.off ? (hi << L.off) | ((ulong(t.z) << L.off) >> 32) : hi;
-    const float scale = tf_e8_half(0x1EEEu);
     _Pragma("clang loop unroll(full)")
     for (uint jj = 0; jj < 4u; ++jj) {
       const uint st = uint(bits >> (44u - jj * L.h)) & 0xFFFFFu;
-      const short2 q = pmul1x_lut[st];
-      w[2u * jj] = float(q.x) * scale;
-      w[2u * jj + 1u] = float(q.y) * scale;
+      const half2 q = tf_e8_pmul1x_int_pair(st);
+      w[2u * jj] = q.x;
+      w[2u * jj + 1u] = q.y;
     }
   } else tf_exlr8_v4_unpack(tag, t.x, t.y, t.z, lane, w);
+}
+template <uint K>
+inline float tf_exlr8_block_scale(uint in_scale, uint ib, const device half* halves) {
+  const float s = in_scale == TF_NONE ? 1.0f : float(halves[in_scale + ib]);
+  return K == 5 ? s * tf_e8_half(0x1EEEu) : s;
 }
 
 // A simdgroup owns a 16-column tile (lane 4 c + q: cols c, c + 8, rows 2 q, +1, +8, +9); members map rows x << 16 | y.
@@ -163,7 +177,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
           part[1][0] = fma(float(w[7]), hi.y, fma(float(w[6]), hi.x, fma(float(w[5]), lo.y, fma(float(w[4]), lo.x, part[1][0]))));
         }
         run = later;
-        const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+        const float s = tf_exlr8_block_scale<K>(j.in_scale, ib, halves);
         total[0][0] = fma(s, part[0][0], total[0][0]);
         total[1][0] = fma(s, part[1][0], total[1][0]);
       }
@@ -190,7 +204,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
           part[1][0] = fma(float(w[7]), hi.y, fma(float(w[6]), hi.x, fma(float(w[5]), lo.y, fma(float(w[4]), lo.x, part[1][0]))));
         }
         run = later;
-        const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+        const float s = tf_exlr8_block_scale<K>(j.in_scale, ib, halves);
         total[0][0] = fma(s, part[0][0], total[0][0]);
         total[1][0] = fma(s, part[1][0], total[1][0]);
       }
@@ -213,7 +227,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
         part[1][0] = fma(float(w[7]), hi.y, fma(float(w[6]), hi.x, fma(float(w[5]), lo.y, fma(float(w[4]), lo.x, part[1][0]))));
       }
       run = later;
-      const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+      const float s = tf_exlr8_block_scale<K>(j.in_scale, ib, halves);
       total[0][0] = fma(s, part[0][0], total[0][0]);
       total[1][0] = fma(s, part[1][0], total[1][0]);
     }
@@ -240,7 +254,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
         part[1][1] = fma(float(w[7]), hi1.y, fma(float(w[6]), hi1.x, fma(float(w[5]), lo1.y, fma(float(w[4]), lo1.x, part[1][1]))));
       }
       run = later;
-      const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+      const float s = tf_exlr8_block_scale<K>(j.in_scale, ib, halves);
       total[0][0] = fma(s, part[0][0], total[0][0]);
       total[1][0] = fma(s, part[1][0], total[1][0]);
       total[0][1] = fma(s, part[0][1], total[0][1]);
@@ -271,7 +285,7 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
       }
       run = later;
       // The input block's scale goes on its partial sums, between 128-wide stages.
-      const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+      const float s = tf_exlr8_block_scale<K>(j.in_scale, ib, halves);
       for (uint i = 0; i < rows; ++i) {
         total[0][i] = fma(s, part[0][i], total[0][i]);
         total[1][i] = fma(s, part[1][i], total[1][i]);
@@ -356,7 +370,7 @@ inline void tf_exlr8_split(const device float* X, const device uchar* W, const d
     if (set == 0) {
       // The input block's scale goes on its partial sums, between 128-wide stages, block after block.
       for (uint s = 0; s < S && ib0 + s < j.blocks; ++s) {
-        const float sc = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib0 + s]);
+        const float sc = tf_exlr8_block_scale<K>(j.in_scale, ib0 + s, halves);
         for (uint i = 0; i < R; ++i)
           for (uint c = 0; c < 2; ++c) total[c][i] = fma(sc, s ? ps[(((s - 1) * R + i) * 8 + ct) * 64 + 2 * lane + c] : part[c][i], total[c][i]);
       }
