@@ -179,11 +179,7 @@ pub fn moe(x: Ctx, e: *mtl.ComputeEncoder, w: *const weights.Moe) !void {
     if (w.exlr8_layer) |ex_idx| {
         const rt = x.exlr8_rt orelse return error.MissingExlr8Runtime;
         const lx = &x.exlr8_layers[ex_idx];
-        try exlr8_model.runRouted(rt, lx, x.k, c, x.pair, e, sc);
-        x.k.rmsNorm(e.*, sc.ref("ysum"), w.norm.ref, sc.ref("ynorm"), sc.rows, .{ .D = c.latent, .x_stride = c.latent, .y_stride = c.latent, .eps = c.eps });
-        rows(x, e.*, sc.ref("ynorm"), w.up, sc.ref("up"), c.latent, H, c.latent, H);
-        try exlr8_model.runShared(rt, lx, x.k, c, x.pair, e, sc);
-        x.k.add(e.*, sc.ref("up"), sc.ref("sh"), sc.ref("delta"), sc.rows * H);
+        try exlr8_model.runMoe(rt, lx, x.k, c, x.pair, e, sc, w);
         return;
     }
 

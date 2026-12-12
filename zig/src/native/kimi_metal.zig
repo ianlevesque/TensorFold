@@ -187,8 +187,8 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const working_limit = @min(limit, gpu.device.maxWorkingSet());
     h.limit = working_limit;
 
-    // Pair exchange slot: max(256 * 7168 * 4, 32 * 81920 * 2) = ~8 MiB; 44 MiB handles full 256-row vocab gather too.
-    const slot_bytes: usize = @max(@as(usize, family.backend.gpu_rows) * c.hidden * 4, @as(usize, family.backend.gpu_rows) * ((c.vocab + 1) / 2) * 2);
+    // Pair exchange slot: max(256 * (3584 + 7168) * 4, 256 * 81920 * 2) = ~40 MiB.
+    const slot_bytes: usize = @max(@as(usize, family.backend.gpu_rows) * (c.latent + c.hidden) * 4, @as(usize, family.backend.gpu_rows) * ((c.vocab + 1) / 2) * 2);
     if (o.speed_up) |sp_path| {
         h.pair = try Pair.init(gpa, io, gpu.device, sp_path, slot_bytes);
     }

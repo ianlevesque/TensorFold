@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const core = @import("core");
 const ex = core.exlr8;
 const op = core.exlr8_projection;
+const pp = core.exlr8_prompt;
 const Pair = core.pair.Pair;
 const st = ex.safetensors;
 const config = @import("config.zig");
@@ -17,10 +18,16 @@ const Config = config.Config;
 const Tensor = store.Tensor;
 const Proj = ex.experts.Proj;
 
-pub const max_sub_rows: u32 = 16;
-pub const max_pairs: usize = 16 * 16; // 16 rows * topk=16 -> <= 256 active routed slots per sub-window
-pub const gu_job_cap: u32 = @intCast(max_pairs * 48); // 24 gate + 24 up jobs per active slot
-pub const down_job_cap: u32 = @intCast(max_pairs * 28); // 28 output-block jobs per active slot
+pub const max_sub_rows: u32 = 1;
+pub const small_max_experts: u32 = 1024;
+pub const nax_max_tiles: u32 = 1024;
+pub const small_gu_cap: u32 = small_max_experts * 48; // 24 gate + 24 up jobs per 1..4-row tail expert
+pub const small_down_cap: u32 = small_max_experts * 28; // 28 output-block jobs per 1..4-row tail expert
+pub const nax_gu_cap: u32 = nax_max_tiles * 48; // 24 gate + 24 up jobs per 5..32-row NAX tile
+pub const nax_down_cap: u32 = nax_max_tiles * 28; // 28 output-block jobs per 5..32-row NAX tile
+pub const nax_m_base: u32 = small_max_experts * 8;
+pub const gu_job_cap: u32 = small_gu_cap;
+pub const down_job_cap: u32 = small_down_cap;
 
 pub fn isExlr8Dir(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) bool {
     const p = std.fs.path.join(gpa, &.{ dir, "dense", "exlr8-vocab.safetensors" }) catch return false;
@@ -113,6 +120,7 @@ pub const Exlr8MoeLayer = struct {
 
 pub const Exlr8Runtime = struct {
     pipes: op.Pipelines,
+    prompt_pipes: pp.Pipelines,
     jobs: mtl.Buffer,
     members: mtl.Buffer,
     wts16: mtl.Buffer,
@@ -132,26 +140,31 @@ pub const Exlr8Runtime = struct {
     sh_ones: mtl.Buffer,
     dummy_where: mtl.Buffer,
 
-    pub fn init(device: mtl.Device, c: *const Config, rows_max: u32) !Exlr8Runtime {
+    pub fn init(gpa: std.mem.Allocator, device: mtl.Device, c: *const Config, rows_max: u32) !Exlr8Runtime {
         const R: usize = (rows_max + 31) / 32 * 32;
+        const max_window_pairs: usize = R * c.topk;
         var pipes = try op.Pipelines.load(device);
         errdefer pipes.deinit();
+        var prompt_pipes = try pp.Pipelines.load(gpa, device);
+        errdefer prompt_pipes.deinit();
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
         var rt: Exlr8Runtime = undefined;
         rt.pipes = pipes;
-        const total_jobs: usize = gu_job_cap + down_job_cap;
+        rt.prompt_pipes = prompt_pipes;
+        const total_jobs: usize = small_gu_cap + small_down_cap + nax_gu_cap + nax_down_cap;
+        const total_members: usize = nax_m_base + @as(usize, nax_max_tiles) * 64;
         const sizes = .{
             .{ "jobs", total_jobs * @sizeOf(op.Job) },
-            .{ "members", max_pairs * 32 * 4 },
-            .{ "wts16", max_pairs * 4 },
-            .{ "sv16", max_pairs * 4 },
-            .{ "suh16", max_pairs * 4 },
-            .{ "dispatch", 8 * 4 },
-            .{ "rot_lat", max_sub_rows * @as(usize, c.latent) * 4 },
-            .{ "gu_buf", max_pairs * 2 * @as(usize, c.moe_inter) * 2 },
-            .{ "act_buf", max_pairs * @as(usize, c.moe_inter) * 2 },
-            .{ "rot_act", max_pairs * @as(usize, c.moe_inter) * 4 },
-            .{ "z_buf", max_pairs * @as(usize, c.latent) * 4 },
+            .{ "members", total_members * 4 },
+            .{ "wts16", max_window_pairs * 4 },
+            .{ "sv16", max_window_pairs * 4 },
+            .{ "suh16", max_window_pairs * 4 },
+            .{ "dispatch", 16 * 4 },
+            .{ "rot_lat", R * @as(usize, c.latent) * 4 },
+            .{ "gu_buf", max_window_pairs * 2 * @as(usize, c.moe_inter) * 2 },
+            .{ "act_buf", max_window_pairs * @as(usize, c.moe_inter) * 2 },
+            .{ "rot_act", max_window_pairs * @as(usize, c.moe_inter) * 4 },
+            .{ "z_buf", max_window_pairs * @as(usize, c.latent) * 4 },
             .{ "sh_rot_in", R * @as(usize, c.hidden) * 4 },
             .{ "sh_gu", R * 2 * @as(usize, c.shared_inter) * 2 },
             .{ "sh_act", R * @as(usize, c.shared_inter) * 2 },
@@ -169,7 +182,7 @@ pub const Exlr8Runtime = struct {
             made += 1;
         }
         @memset(rt.sh_ones.slice(f32, R), 1.0);
-        @memset(rt.z_buf.slice(f32, max_pairs * c.latent), 0.0);
+        @memset(rt.z_buf.slice(f32, max_window_pairs * c.latent), 0.0);
         return rt;
     }
 
@@ -181,6 +194,7 @@ pub const Exlr8Runtime = struct {
     pub fn deinit(rt: *Exlr8Runtime) void {
         const info = @typeInfo(Exlr8Runtime).@"struct";
         inline for (info.field_names, info.field_types) |f, T| if (T == mtl.Buffer) @field(rt, f).deinit();
+        rt.prompt_pipes.deinit();
         rt.pipes.deinit();
     }
 };
@@ -734,39 +748,35 @@ pub fn loadHeadAndLayers(
     }
 }
 
-pub fn runRouted(
+fn encodeRoutedLocal(
     rt: *Exlr8Runtime,
     lx: *const Exlr8MoeLayer,
     k: *const kernels.Kernels,
     c: *const Config,
-    pair: ?*Pair,
-    e: *mtl.ComputeEncoder,
+    e: mtl.ComputeEncoder,
     sc: *Scratch,
+    y_out: op.Ref,
+    y_f32: bool,
 ) !void {
-    const solo = pair == null or pair.?.solo;
     const halves: u32 = c.moe_inter / 128; // 24
     const latent_blocks: u32 = c.latent / 128; // 28
-    var r0: u32 = 0;
-    while (r0 < sc.rows) : (r0 += max_sub_rows) {
-        const rn = @min(max_sub_rows, sc.rows - r0);
-        const pairs_n = rn * c.topk;
-        const tids_sub = sc.ref("tids").at(@as(usize, r0) * c.topk * 4);
-        const tw_sub = sc.ref("tw").at(@as(usize, r0) * c.topk * 4);
-        const lat_sub = sc.ref("lat").at(@as(usize, r0) * c.latent * 2);
+    const rn = sc.rows;
+    const pairs_n = rn * c.topk;
 
-        k.plan(e.*, tids_sub, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("where"), .{
+    if (rn <= max_sub_rows) {
+        k.plan(e, sc.ref("tids"), sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("where"), .{
             .pairs = pairs_n,
             .experts = c.experts,
             .first = lx.first_e,
             .last = lx.last_e,
         });
         k.exlr8MoeJobs(
-            e.*,
+            e,
             sc.ref("slots"),
             sc.ref("nslots"),
             sc.ref("pairs"),
-            tids_sub,
-            tw_sub,
+            sc.ref("tids"),
+            sc.ref("tw"),
             .{ .buf = lx.routed_desc },
             .{
                 .rows = rn,
@@ -787,8 +797,8 @@ pub fn runRouted(
         );
         try op.encodeRotate(
             &rt.pipes,
-            e.*,
-            .{ .buf = lat_sub.buf, .off = lat_sub.off },
+            e,
+            .{ .buf = sc.lat },
             lx.routed_signs,
             lx.routed_halves,
             .{ .buf = rt.rot_lat },
@@ -799,7 +809,7 @@ pub fn runRouted(
         );
         try op.encodeProjectIndirect(
             &rt.pipes,
-            e.*,
+            e,
             .{ .buf = rt.rot_lat },
             .{
                 .weights = lx.routed_weights,
@@ -809,7 +819,7 @@ pub fn runRouted(
                 .jobs = rt.jobs,
                 .count = gu_job_cap,
                 .blocks = latent_blocks,
-                .sets = if (rn <= 2) 4 else if (rn <= 4) 2 else 1,
+                .sets = 0,
             },
             .{ .buf = rt.gu_buf },
             rn,
@@ -820,7 +830,7 @@ pub fn runRouted(
             .{ .buf = rt.dispatch, .off = 0 },
         );
         k.situMul(
-            e.*,
+            e,
             .{ .buf = rt.gu_buf },
             .{ .buf = rt.act_buf },
             sc.ref("where"),
@@ -829,7 +839,7 @@ pub fn runRouted(
         );
         try op.encodeRotate(
             &rt.pipes,
-            e.*,
+            e,
             .{ .buf = rt.act_buf },
             lx.routed_signs,
             lx.routed_halves,
@@ -848,7 +858,7 @@ pub fn runRouted(
         );
         try op.encodeProjectIndirect(
             &rt.pipes,
-            e.*,
+            e,
             .{ .buf = rt.rot_act },
             .{
                 .weights = lx.routed_weights,
@@ -859,7 +869,7 @@ pub fn runRouted(
                 .jobs_off = @as(usize, gu_job_cap) * @sizeOf(op.Job),
                 .count = down_job_cap,
                 .blocks = halves,
-                .sets = if (rn <= 2) 4 else if (rn <= 4) 2 else 1,
+                .sets = 0,
             },
             .{ .buf = rt.z_buf },
             rn,
@@ -869,35 +879,292 @@ pub fn runRouted(
             .{ .buf = rt.members },
             .{ .buf = rt.dispatch, .off = 16 },
         );
-        const y_out: op.Ref = if (solo)
-            .{ .buf = sc.ysum, .off = @as(usize, r0) * c.latent * 2 }
-        else blk: {
-            const p = pair.?.part();
-            break :blk .{ .buf = p.buf, .off = p.off + @as(usize, r0) * c.latent * 4 };
-        };
-        try op.encodeCombine(
-            &rt.pipes,
-            e.*,
-            .{ .buf = rt.z_buf },
-            .{ .buf = rt.wts16 },
-            .{ .buf = rt.sv16 },
-            lx.routed_halves,
-            lx.routed_signs,
-            y_out,
+    } else {
+        k.exlr8MoeJobsPrompt(
+            e,
+            sc.ref("tids"),
+            sc.ref("tw"),
+            .{ .buf = lx.routed_desc },
             .{
                 .rows = rn,
-                .slots = c.topk,
-                .z_stride = c.topk * c.latent,
-                .y_stride = c.latent,
-                .y_f32 = @intFromBool(!solo),
-                .sign = c.latent,
-                .z_slot = c.latent,
-                .per_row = 1,
+                .halves = halves,
+                .latent_blocks = latent_blocks,
+                .topk = c.topk,
+                .first_e = lx.first_e,
+                .last_e = lx.last_e,
+                .small_gu_cap = small_gu_cap,
+                .small_down_cap = small_down_cap,
+                .nax_gu_cap = nax_gu_cap,
+                .nax_m_base = nax_m_base,
+                .routed_scale = c.routed_scale,
             },
+            sc.ref("where"),
+            .{ .buf = rt.jobs },
+            .{ .buf = rt.members },
+            .{ .buf = rt.wts16 },
+            .{ .buf = rt.sv16 },
+            .{ .buf = rt.suh16 },
+            .{ .buf = rt.dispatch },
+        );
+        try op.encodeRotate(
+            &rt.pipes,
+            e,
+            .{ .buf = sc.lat },
+            lx.routed_signs,
+            lx.routed_halves,
+            .{ .buf = rt.rot_lat },
+            .{ .rows = rn, .x_stride = c.latent, .r_stride = c.latent, .sign = 0 },
             latent_blocks,
+            1,
+            null,
+        );
+        try op.encodeProjectIndirect(
+            &rt.pipes,
+            e,
+            .{ .buf = rt.rot_lat },
+            .{
+                .weights = lx.routed_weights,
+                .bases = lx.routed_bases,
+                .halves = lx.routed_halves,
+                .signs = lx.routed_signs,
+                .jobs = rt.jobs,
+                .count = small_gu_cap,
+                .blocks = latent_blocks,
+                .sets = 1,
+            },
+            .{ .buf = rt.gu_buf },
+            4,
+            c.latent,
+            2 * c.moe_inter,
+            false,
+            .{ .buf = rt.members },
+            .{ .buf = rt.dispatch, .off = 0 },
+        );
+        pp.encodeNaxIndirect(
+            &rt.prompt_pipes,
+            e,
+            .{ .buf = rt.rot_lat },
+            .{
+                .weights = lx.routed_weights,
+                .bases = lx.routed_bases,
+                .halves = lx.routed_halves,
+                .signs = lx.routed_signs,
+                .jobs = rt.jobs,
+                .jobs_off = @as(usize, small_gu_cap + small_down_cap) * @sizeOf(op.Job),
+                .count = nax_gu_cap,
+                .blocks = latent_blocks,
+            },
+            .{ .buf = rt.gu_buf },
+            c.latent,
+            2 * c.moe_inter,
+            false,
+            .{ .buf = rt.members },
+            .{ .buf = rt.dispatch, .off = 32 },
+        );
+        k.situMul(
+            e,
+            .{ .buf = rt.gu_buf },
+            .{ .buf = rt.act_buf },
+            sc.ref("where"),
+            .{ .buf = rt.z_buf },
+            .{ .rows = pairs_n, .N = c.moe_inter, .check_where = 1, .z_cols = c.latent, .beta = c.situ_beta, .lin = c.situ_linear },
+        );
+        try op.encodeRotate(
+            &rt.pipes,
+            e,
+            .{ .buf = rt.act_buf },
+            lx.routed_signs,
+            lx.routed_halves,
+            .{ .buf = rt.rot_act },
+            .{
+                .rows = rn,
+                .x_stride = c.topk * c.moe_inter,
+                .r_stride = c.topk * c.moe_inter,
+                .slot_cols = c.moe_inter,
+                .scales = 1,
+                .row_slots = c.topk,
+            },
+            halves,
+            c.topk,
+            .{ .buf = rt.suh16 },
+        );
+        try op.encodeProjectIndirect(
+            &rt.pipes,
+            e,
+            .{ .buf = rt.rot_act },
+            .{
+                .weights = lx.routed_weights,
+                .bases = lx.routed_bases,
+                .halves = lx.routed_halves,
+                .signs = lx.routed_signs,
+                .jobs = rt.jobs,
+                .jobs_off = @as(usize, small_gu_cap) * @sizeOf(op.Job),
+                .count = small_down_cap,
+                .blocks = halves,
+                .sets = 1,
+            },
+            .{ .buf = rt.z_buf },
+            4,
+            c.moe_inter,
+            c.latent,
+            true,
+            .{ .buf = rt.members },
+            .{ .buf = rt.dispatch, .off = 16 },
+        );
+        pp.encodeNaxIndirect(
+            &rt.prompt_pipes,
+            e,
+            .{ .buf = rt.rot_act },
+            .{
+                .weights = lx.routed_weights,
+                .bases = lx.routed_bases,
+                .halves = lx.routed_halves,
+                .signs = lx.routed_signs,
+                .jobs = rt.jobs,
+                .jobs_off = @as(usize, small_gu_cap + small_down_cap + nax_gu_cap) * @sizeOf(op.Job),
+                .count = nax_down_cap,
+                .blocks = halves,
+            },
+            .{ .buf = rt.z_buf },
+            c.moe_inter,
+            c.latent,
+            true,
+            .{ .buf = rt.members },
+            .{ .buf = rt.dispatch, .off = 48 },
         );
     }
+
+    try op.encodeCombine(
+        &rt.pipes,
+        e,
+        .{ .buf = rt.z_buf },
+        .{ .buf = rt.wts16 },
+        .{ .buf = rt.sv16 },
+        lx.routed_halves,
+        lx.routed_signs,
+        y_out,
+        .{
+            .rows = rn,
+            .slots = c.topk,
+            .z_stride = c.topk * c.latent,
+            .y_stride = c.latent,
+            .y_f32 = @intFromBool(y_f32),
+            .sign = c.latent,
+            .z_slot = c.latent,
+            .per_row = 1,
+        },
+        latent_blocks,
+    );
+}
+
+pub fn runRouted(
+    rt: *Exlr8Runtime,
+    lx: *const Exlr8MoeLayer,
+    k: *const kernels.Kernels,
+    c: *const Config,
+    pair: ?*Pair,
+    e: *mtl.ComputeEncoder,
+    sc: *Scratch,
+) !void {
+    const solo = pair == null or pair.?.solo;
+    const y_out: op.Ref = if (solo) .{ .buf = sc.ysum } else pair.?.part();
+    try encodeRoutedLocal(rt, lx, k, c, e.*, sc, y_out, !solo);
     if (!solo) pair.?.sumBf16(e, .{ .buf = sc.ysum }, sc.rows, c.latent, c.latent);
+}
+
+fn encodeSharedLocal(
+    rt: *Exlr8Runtime,
+    lx: *const Exlr8MoeLayer,
+    k: *const kernels.Kernels,
+    c: *const Config,
+    e: mtl.ComputeEncoder,
+    sc: *Scratch,
+    y_out: op.Ref,
+    y_f32: bool,
+) !void {
+    const sh_inter: u32 = lx.local_sh_halves * 128;
+    const hidden_blocks: usize = c.hidden / 128; // 56
+    try op.encodeRotate(
+        &rt.pipes,
+        e,
+        .{ .buf = sc.xin },
+        lx.shared_signs,
+        lx.shared_halves,
+        .{ .buf = rt.sh_rot_in },
+        .{ .rows = sc.rows, .x_stride = c.hidden, .r_stride = c.hidden, .sign = 0 },
+        hidden_blocks,
+        1,
+        null,
+    );
+    const gu_tables: op.Tables = .{
+        .weights = lx.shared_weights,
+        .bases = lx.shared_bases,
+        .halves = lx.shared_halves,
+        .signs = lx.shared_signs,
+        .jobs = lx.shared_gu_jobs,
+        .count = 2 * lx.local_sh_halves,
+        .blocks = hidden_blocks,
+    };
+    if (sc.rows >= 8) {
+        try pp.encodeNax(&rt.prompt_pipes, e, .{ .buf = rt.sh_rot_in }, gu_tables, .{ .buf = rt.sh_gu }, sc.rows, c.hidden, 2 * sh_inter, false, null);
+    } else {
+        try op.encodeProject(&rt.pipes, e, .{ .buf = rt.sh_rot_in }, gu_tables, .{ .buf = rt.sh_gu }, sc.rows, c.hidden, 2 * sh_inter, false, null);
+    }
+    k.situMul(
+        e,
+        .{ .buf = rt.sh_gu },
+        .{ .buf = rt.sh_act },
+        .{ .buf = rt.dummy_where },
+        .{ .buf = rt.sh_z },
+        .{ .rows = sc.rows, .N = sh_inter, .check_where = 0, .z_cols = 0, .beta = c.situ_beta, .lin = c.situ_linear },
+    );
+    try op.encodeRotate(
+        &rt.pipes,
+        e,
+        .{ .buf = rt.sh_act },
+        lx.shared_signs,
+        lx.shared_halves,
+        .{ .buf = rt.sh_rot_act },
+        .{ .rows = sc.rows, .x_stride = sh_inter, .r_stride = sh_inter, .scale = lx.shared_down_suh },
+        lx.local_sh_halves,
+        1,
+        null,
+    );
+    const down_tables: op.Tables = .{
+        .weights = lx.shared_weights,
+        .bases = lx.shared_bases,
+        .halves = lx.shared_halves,
+        .signs = lx.shared_signs,
+        .jobs = lx.shared_down_jobs,
+        .count = hidden_blocks,
+        .blocks = lx.local_sh_halves,
+    };
+    if (sc.rows >= 8) {
+        try pp.encodeNax(&rt.prompt_pipes, e, .{ .buf = rt.sh_rot_act }, down_tables, .{ .buf = rt.sh_z }, sc.rows, sh_inter, c.hidden, true, null);
+    } else {
+        try op.encodeProject(&rt.pipes, e, .{ .buf = rt.sh_rot_act }, down_tables, .{ .buf = rt.sh_z }, sc.rows, sh_inter, c.hidden, true, null);
+    }
+    try op.encodeCombine(
+        &rt.pipes,
+        e,
+        .{ .buf = rt.sh_z },
+        .{ .buf = rt.sh_ones },
+        .{ .buf = lx.shared_sv_buf },
+        lx.shared_halves,
+        lx.shared_signs,
+        y_out,
+        .{
+            .rows = sc.rows,
+            .slots = 1,
+            .z_stride = c.hidden,
+            .y_stride = c.hidden,
+            .y_f32 = @intFromBool(y_f32),
+            .sign = c.hidden,
+            .z_slot = c.hidden,
+            .per_row = 0,
+        },
+        hidden_blocks,
+    );
 }
 
 pub fn runShared(
@@ -910,101 +1177,36 @@ pub fn runShared(
     sc: *Scratch,
 ) !void {
     const solo = pair == null or pair.?.solo;
-    const sh_inter: u32 = lx.local_sh_halves * 128;
-    const hidden_blocks: usize = c.hidden / 128; // 56
-    try op.encodeRotate(
-        &rt.pipes,
-        e.*,
-        .{ .buf = sc.xin },
-        lx.shared_signs,
-        lx.shared_halves,
-        .{ .buf = rt.sh_rot_in },
-        .{ .rows = sc.rows, .x_stride = c.hidden, .r_stride = c.hidden, .sign = 0 },
-        hidden_blocks,
-        1,
-        null,
-    );
-    try op.encodeProject(
-        &rt.pipes,
-        e.*,
-        .{ .buf = rt.sh_rot_in },
-        .{
-            .weights = lx.shared_weights,
-            .bases = lx.shared_bases,
-            .halves = lx.shared_halves,
-            .signs = lx.shared_signs,
-            .jobs = lx.shared_gu_jobs,
-            .count = 2 * lx.local_sh_halves,
-            .blocks = hidden_blocks,
-        },
-        .{ .buf = rt.sh_gu },
-        sc.rows,
-        c.hidden,
-        2 * sh_inter,
-        false,
-        null,
-    );
-    k.situMul(
-        e.*,
-        .{ .buf = rt.sh_gu },
-        .{ .buf = rt.sh_act },
-        .{ .buf = rt.dummy_where },
-        .{ .buf = rt.sh_z },
-        .{ .rows = sc.rows, .N = sh_inter, .check_where = 0, .z_cols = 0, .beta = c.situ_beta, .lin = c.situ_linear },
-    );
-    try op.encodeRotate(
-        &rt.pipes,
-        e.*,
-        .{ .buf = rt.sh_act },
-        lx.shared_signs,
-        lx.shared_halves,
-        .{ .buf = rt.sh_rot_act },
-        .{ .rows = sc.rows, .x_stride = sh_inter, .r_stride = sh_inter, .scale = lx.shared_down_suh },
-        lx.local_sh_halves,
-        1,
-        null,
-    );
-    try op.encodeProject(
-        &rt.pipes,
-        e.*,
-        .{ .buf = rt.sh_rot_act },
-        .{
-            .weights = lx.shared_weights,
-            .bases = lx.shared_bases,
-            .halves = lx.shared_halves,
-            .signs = lx.shared_signs,
-            .jobs = lx.shared_down_jobs,
-            .count = hidden_blocks,
-            .blocks = lx.local_sh_halves,
-        },
-        .{ .buf = rt.sh_z },
-        sc.rows,
-        sh_inter,
-        c.hidden,
-        true,
-        null,
-    );
     const y_out: op.Ref = if (solo) .{ .buf = sc.sh } else pair.?.part();
-    try op.encodeCombine(
-        &rt.pipes,
-        e.*,
-        .{ .buf = rt.sh_z },
-        .{ .buf = rt.sh_ones },
-        .{ .buf = lx.shared_sv_buf },
-        lx.shared_halves,
-        lx.shared_signs,
-        y_out,
-        .{
-            .rows = sc.rows,
-            .slots = 1,
-            .z_stride = c.hidden,
-            .y_stride = c.hidden,
-            .y_f32 = @intFromBool(!solo),
-            .sign = c.hidden,
-            .z_slot = c.hidden,
-            .per_row = 0,
-        },
-        hidden_blocks,
-    );
+    try encodeSharedLocal(rt, lx, k, c, e.*, sc, y_out, !solo);
     if (!solo) pair.?.sumBf16(e, .{ .buf = sc.sh }, sc.rows, c.hidden, c.hidden);
+}
+
+/// Fused routed + shared EXLR8 MoE sublayer: exchanges both `ysum` (`rows x latent`) and `sh` (`rows x hidden`)
+/// across one TP=2 Pair seam instead of two, then applies LatentMoE RMSNorm + up-projection + residual sum.
+pub fn runMoe(
+    rt: *Exlr8Runtime,
+    lx: *const Exlr8MoeLayer,
+    k: *const kernels.Kernels,
+    c: *const Config,
+    pair: ?*Pair,
+    e: *mtl.ComputeEncoder,
+    sc: *Scratch,
+    w: *const weights.Moe,
+) !void {
+    const solo = pair == null or pair.?.solo;
+    if (solo) {
+        try encodeRoutedLocal(rt, lx, k, c, e.*, sc, .{ .buf = sc.ysum }, false);
+        try encodeSharedLocal(rt, lx, k, c, e.*, sc, .{ .buf = sc.sh }, false);
+    } else {
+        const p = pair.?;
+        const part_ref = p.part();
+        const routed_bytes = @as(usize, sc.rows) * c.latent * 4;
+        try encodeRoutedLocal(rt, lx, k, c, e.*, sc, part_ref, true);
+        try encodeSharedLocal(rt, lx, k, c, e.*, sc, .{ .buf = part_ref.buf, .off = part_ref.off + routed_bytes }, true);
+        p.sumBf16Two(e, .{ .buf = sc.ysum }, c.latent, c.latent, .{ .buf = sc.sh }, c.hidden, c.hidden, sc.rows);
+    }
+    k.rmsNorm(e.*, sc.ref("ysum"), w.norm.ref, sc.ref("ynorm"), sc.rows, .{ .D = c.latent, .x_stride = c.latent, .y_stride = c.latent, .eps = c.eps });
+    k.rows(e.*, sc.ref("ynorm"), w.up.ref, sc.ref("up"), sc.ref("part"), false, .{ .K = c.latent, .N = c.hidden, .rows = sc.rows, .x_stride = c.latent, .y_stride = c.hidden });
+    k.add(e.*, sc.ref("up"), sc.ref("sh"), sc.ref("delta"), sc.rows * c.hidden);
 }

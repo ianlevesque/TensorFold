@@ -43,6 +43,20 @@ pub const Exlr8ExpertDesc = extern struct {
     down_block: u32,
 };
 pub const Exlr8JobsArgs = extern struct { rows: u32, halves: u32, latent_blocks: u32, topk: u32, first_e: u32, last_e: u32, gu_cap: u32, routed_scale: f32 };
+pub const Exlr8PromptJobsArgs = extern struct {
+    rows: u32,
+    halves: u32,
+    latent_blocks: u32,
+    topk: u32,
+    first_e: u32,
+    last_e: u32,
+    small_gu_cap: u32,
+    small_down_cap: u32,
+    nax_gu_cap: u32,
+    nax_m_base: u32,
+    pad0: u32 = 0,
+    routed_scale: f32,
+};
 pub const SituArgs = extern struct { rows: u32, N: u32, check_where: u32, z_cols: u32, beta: f32, lin: f32 };
 
 pub const res_delta: u32 = 1;
@@ -105,6 +119,7 @@ pub const Kernels = struct {
     mla_attend_sparse: mtl.Pipeline,
     mla_merge_sparse: mtl.Pipeline,
     exlr8_moe_jobs: mtl.Pipeline,
+    exlr8_moe_jobs_prompt: mtl.Pipeline,
     situ_mul: mtl.Pipeline,
 
     pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
@@ -397,6 +412,36 @@ pub const Kernels = struct {
         e.setBuffer(suh16.buf, suh16.off, 11);
         e.setBuffer(dispatch.buf, dispatch.off, 12);
         e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn exlr8MoeJobsPrompt(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        tids: Ref,
+        tw: Ref,
+        ex_desc: Ref,
+        a: Exlr8PromptJobsArgs,
+        where: Ref,
+        jobs: Ref,
+        members: Ref,
+        wts: Ref,
+        sv: Ref,
+        suh: Ref,
+        dispatch: Ref,
+    ) void {
+        e.setPipeline(k.exlr8_moe_jobs_prompt);
+        e.setBuffer(tids.buf, tids.off, 0);
+        e.setBuffer(tw.buf, tw.off, 1);
+        e.setBuffer(ex_desc.buf, ex_desc.off, 2);
+        e.setValue(a, 3);
+        e.setBuffer(where.buf, where.off, 4);
+        e.setBuffer(jobs.buf, jobs.off, 5);
+        e.setBuffer(members.buf, members.off, 6);
+        e.setBuffer(wts.buf, wts.off, 7);
+        e.setBuffer(sv.buf, sv.off, 8);
+        e.setBuffer(suh.buf, suh.off, 9);
+        e.setBuffer(dispatch.buf, dispatch.off, 10);
+        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(1024, 1, 1));
     }
 
     pub fn situMul(k: *const Kernels, e: mtl.ComputeEncoder, gu: Ref, act: Ref, where: Ref, z: Ref, a: SituArgs) void {

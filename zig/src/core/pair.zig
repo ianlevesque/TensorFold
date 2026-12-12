@@ -390,6 +390,51 @@ pub const Pair = struct {
         e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
     }
 
+    /// Exchange two contiguous fp32 partial tensors (`rows x width_a` followed by `rows x width_b`) in one seam
+    /// and write `bf16(rank0 + rank1)` to `out_a` and `out_b`.
+    pub fn sumBf16Two(
+        p: *Pair,
+        e: *mtl.ComputeEncoder,
+        out_a: Ref,
+        width_a: u32,
+        stride_a: u32,
+        out_b: Ref,
+        width_b: u32,
+        stride_b: u32,
+        rows: u32,
+    ) void {
+        const bytes_a = @as(usize, rows) * width_a * 4;
+        const bytes_b = @as(usize, rows) * width_b * 4;
+        const x64 = p.queue64(bytes_a + bytes_b);
+        const x: u32 = @truncate(x64);
+        if (p.solo) {
+            e.setPipeline(p.sum_bf16);
+            e.setValue(PairRows{ .width = width_a, .stride = stride_a, .rank = p.rank, .x = x, .eps = 0 }, 0);
+            e.setBuffer(p.wbuf, p.l.send(x64), 1);
+            e.setBuffer(out_a.buf, out_a.off, 2);
+            e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+            e.setValue(PairRows{ .width = width_b, .stride = stride_b, .rank = p.rank, .x = x, .eps = 0 }, 0);
+            e.setBuffer(p.wbuf, p.l.send(x64) + bytes_a, 1);
+            e.setBuffer(out_b.buf, out_b.off, 2);
+            e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+            return;
+        }
+        p.event_seams.store(true, .release);
+        seam64(e, p.fence, p.posted_ev, p.landed_ev, x64);
+        e.setPipeline(p.sum_bf16);
+        e.setBuffer(p.wbuf, p.l.sync(), 0);
+        e.setValue(PairRows{ .width = width_a, .stride = stride_a, .rank = p.rank, .x = x, .eps = 0 }, 1);
+        e.setBuffer(p.wbuf, p.l.send(x64), 2);
+        e.setBuffer(p.wbuf, p.l.recv(x64), 3);
+        e.setBuffer(out_a.buf, out_a.off, 4);
+        e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+        e.setValue(PairRows{ .width = width_b, .stride = stride_b, .rank = p.rank, .x = x, .eps = 0 }, 1);
+        e.setBuffer(p.wbuf, p.l.send(x64) + bytes_a, 2);
+        e.setBuffer(p.wbuf, p.l.recv(x64) + bytes_a, 3);
+        e.setBuffer(out_b.buf, out_b.off, 4);
+        e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
+    }
+
     /// After `part()` was written with `rows x half_width` bf16 values (`half_width` even): gather [rank0, rank1] into `out`.
     pub fn gatherBf16(p: *Pair, e: *mtl.ComputeEncoder, out: Ref, rows: u32, half_width: u32, out_stride: u32) void {
         std.debug.assert(half_width % 2 == 0 and out_stride % 2 == 0);

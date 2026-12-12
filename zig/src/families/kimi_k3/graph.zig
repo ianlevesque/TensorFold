@@ -58,7 +58,7 @@ pub const Graph = struct {
         };
         errdefer g.deinit();
         if (c.layers > c.dense_layers) {
-            g.exlr8_rt = try exlr8_model.Exlr8Runtime.init(device, &c, rows_max);
+            g.exlr8_rt = try exlr8_model.Exlr8Runtime.init(a, device, &c, rows_max);
         }
         try exlr8_model.loadHeadAndLayers(a, io, device, queue, k, &c, plan, dir, g.layers, &g.ready, &g.head, &g.prepared, &g.exlr8_layers);
         return g;

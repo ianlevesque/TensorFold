@@ -287,6 +287,125 @@ kernel void k3_exlr8_moe_jobs(device const uint* slots [[buffer(0)]], device con
   }
 }
 
+struct K3Exlr8PromptJobsArgs {
+  uint rows, halves, latent_blocks, topk;
+  uint first_e, last_e, small_gu_cap, small_down_cap;
+  uint nax_gu_cap, nax_m_base, pad0;
+  float routed_scale;
+};
+
+// Full-window EXLR8 routed job builder (up to 256 rows x topk 16): groups all rows by local expert once,
+// placing 1..4-row tail experts into Bucket A (tf_exlr8_project_4) and 5..32-row tiles into Bucket B (tf_exlr8_prompt_nax).
+kernel void k3_exlr8_moe_jobs_prompt(device const uint* tids [[buffer(0)]], device const float* tw [[buffer(1)]],
+                                     device const K3Exlr8ExpertDesc* ex [[buffer(2)]],
+                                     constant K3Exlr8PromptJobsArgs& a [[buffer(3)]], device uint* where [[buffer(4)]],
+                                     device K3Exlr8Job* jobs [[buffer(5)]], device uint* members [[buffer(6)]],
+                                     device float* wts [[buffer(7)]], device uint* sv [[buffer(8)]],
+                                     device uint* suh [[buffer(9)]], device uint* dispatch [[buffer(10)]],
+                                     uint t [[thread_index_in_threadgroup]]) {
+  threadgroup ushort small_off[1025];
+  threadgroup ushort nax_off[1025];
+  const uint total_picks = a.rows * a.topk;
+  const uint local_n = a.last_e - a.first_e;
+  const uint loc = 128u * a.halves;
+
+  for (uint p = t; p < total_picks; p += 1024u) {
+    const uint e = tids[p];
+    if (e >= a.first_e && e < a.last_e) {
+      const uint le = e - a.first_e;
+      where[p] = p;
+      wts[p] = tw[p] * a.routed_scale;
+      sv[p] = ex[le].down_block;
+      suh[p] = ex[le].down_suh;
+    } else {
+      where[p] = NOWHERE;
+      wts[p] = 0.0f;
+      sv[p] = 0u;
+      suh[p] = 0u;
+    }
+  }
+
+  if (t < local_n) {
+    const uint target_e = a.first_e + t;
+    uint n = 0;
+    for (uint p = 0; p < total_picks; ++p) n += (tids[p] == target_e) ? 1u : 0u;
+    small_off[t + 1] = ushort((n >= 1u && n <= 4u) ? 1u : 0u);
+    nax_off[t + 1] = ushort(n >= 5u ? (n + 31u) / 32u : 0u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0) {
+    small_off[0] = 0;
+    nax_off[0] = 0;
+    for (uint le = 0; le < local_n; ++le) {
+      small_off[le + 1] = ushort(uint(small_off[le + 1]) + uint(small_off[le]));
+      nax_off[le + 1] = ushort(uint(nax_off[le + 1]) + uint(nax_off[le]));
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint nax_gu_base = a.small_gu_cap + a.small_down_cap;
+  const uint nax_down_base = nax_gu_base + a.nax_gu_cap;
+
+  if (t < local_n) {
+    const uint target_e = a.first_e + t;
+    const uint s0 = uint(small_off[t]), s1 = uint(small_off[t + 1]);
+    const uint n0 = uint(nax_off[t]), n1 = uint(nax_off[t + 1]);
+    if (s1 > s0) {
+      const uint gm = s0 * 8u, dm = gm + 4u;
+      uint cnt = 0;
+      for (uint p = 0; p < total_picks; ++p) {
+        if (tids[p] != target_e) continue;
+        const uint r = p / a.topk;
+        members[gm + cnt] = (r << 16) | p;
+        members[dm + cnt] = (p << 16) | p;
+        ++cnt;
+      }
+      device const K3Exlr8ExpertDesc& d = ex[t];
+      for (uint h = 0; h < a.halves; ++h) {
+        const uint c = 128u * h;
+        jobs[s0 * 2u * a.halves + 2u * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, cnt};
+        jobs[s0 * 2u * a.halves + 2u * h + 1u] = K3Exlr8Job{d.up_k[h], a.latent_blocks, d.up_base[h], d.up_block[h], d.up_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, loc + c, 0, gm, cnt};
+      }
+      for (uint ob = 0; ob < a.latent_blocks; ++ob) {
+        jobs[a.small_gu_cap + s0 * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128u * ob, 1, dm, cnt};
+      }
+    } else if (n1 > n0) {
+      uint cnt = 0;
+      for (uint p = 0; p < total_picks; ++p) {
+        if (tids[p] != target_e) continue;
+        const uint r = p / a.topk;
+        const uint m = a.nax_m_base + (n0 + cnt / 32u) * 64u + (cnt % 32u);
+        members[m] = (r << 16) | p;
+        members[m + 32u] = (p << 16) | p;
+        ++cnt;
+      }
+      device const K3Exlr8ExpertDesc& d = ex[t];
+      const uint tiles = n1 - n0;
+      for (uint i = 0; i < tiles; ++i) {
+        const uint tile = n0 + i, tc = min(32u, cnt - 32u * i);
+        const uint gm = a.nax_m_base + tile * 64u, dm = gm + 32u;
+        for (uint h = 0; h < a.halves; ++h) {
+          const uint c = 128u * h;
+          jobs[nax_gu_base + tile * 2u * a.halves + 2u * h] = K3Exlr8Job{d.gate_k[h], a.latent_blocks, d.gate_base[h], d.gate_block[h], d.gate_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, c, 0, gm, tc};
+          jobs[nax_gu_base + tile * 2u * a.halves + 2u * h + 1u] = K3Exlr8Job{d.up_k[h], a.latent_blocks, d.up_base[h], d.up_block[h], d.up_chan[h], 0xFFFFFFFFu, 0xFFFFFFFFu, 0, loc + c, 0, gm, tc};
+        }
+        for (uint ob = 0; ob < a.latent_blocks; ++ob) {
+          jobs[nax_down_base + tile * a.latent_blocks + ob] = K3Exlr8Job{d.down_k, a.halves, d.down_base + ob * a.halves, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 128u * ob, 1, dm, tc};
+        }
+      }
+    }
+  }
+
+  if (t == 0) {
+    const uint small_total = uint(small_off[local_n]);
+    const uint nax_total = uint(nax_off[local_n]);
+    dispatch[0] = small_total * 2u * a.halves, dispatch[1] = 1u, dispatch[2] = 1u, dispatch[3] = 0u;
+    dispatch[4] = small_total * a.latent_blocks, dispatch[5] = 1u, dispatch[6] = 1u, dispatch[7] = 0u;
+    dispatch[8] = nax_total * 2u * a.halves, dispatch[9] = 1u, dispatch[10] = 1u, dispatch[11] = 0u;
+    dispatch[12] = nax_total * a.latent_blocks, dispatch[13] = 1u, dispatch[14] = 1u, dispatch[15] = 0u;
+  }
+}
+
 struct SituArgs {
   uint rows, N, check_where, z_cols;
   float beta, lin;

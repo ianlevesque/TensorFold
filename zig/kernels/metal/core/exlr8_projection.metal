@@ -126,38 +126,91 @@ inline void tf_exlr8_job(const device float* X, const device uchar* W, const dev
   const device uchar* run = W + bases[j.base];
   uint3 next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>(run + sg * TB), lane, L);
   // Small capacities alternate tiles; wider capacities keep the original load and end barriers.
-  for (uint ib = 0; ib < j.blocks; ++ib) {
-    threadgroup float* tile = alternate && (ib & 1) ? zs : xs;
-    for (uint i = tid; i < R * 128; i += 256) {
-      const uint rr = i / 128;
-      tile[i] = rr < rows
-          ? tf_exlr8_v4_activation(j.k, X[ulong(j.count ? members[j.members + rr] >> 16 : rr) * a.x_stride + j.x_col + ib * 128 + i % 128])
-          : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < R; ++i) part[0][i] = part[1][i] = 0.0f;
-    const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
-    for (uint r = 0; r < 8; ++r) {
-      const uint3 now = next;
-      next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
-      typename TfExlr8Weight<K>::Type w[8];
-      tf_exlr8_job_unpack<K>(now, lane, j.k, L, w);
-      for (uint i = 0; i < R; ++i) {
-        const threadgroup float* x = tile + i * 128 + 16 * r + r0;
-        const float2 lo = *reinterpret_cast<const threadgroup float2*>(x);
-        const float2 hi = *reinterpret_cast<const threadgroup float2*>(x + 8);
-        part[0][i] = fma(float(w[3]), hi.y, fma(float(w[2]), hi.x, fma(float(w[1]), lo.y, fma(float(w[0]), lo.x, part[0][i]))));
-        part[1][i] = fma(float(w[7]), hi.y, fma(float(w[6]), hi.x, fma(float(w[5]), lo.y, fma(float(w[4]), lo.x, part[1][i]))));
+  if constexpr (R == 1) {
+    if (rows > 0 && (j.k & 131072u) == 0u) {
+      const device float* x_row = X + ulong(j.count ? members[j.members] >> 16 : 0u) * a.x_stride + j.x_col;
+      for (uint ib = 0; ib < j.blocks; ++ib) {
+        part[0][0] = part[1][0] = 0.0f;
+        const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
+        const device float* xb = x_row + ib * 128;
+        for (uint r = 0; r < 8; ++r) {
+          const uint3 now = next;
+          next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+          typename TfExlr8Weight<K>::Type w[8];
+          tf_exlr8_job_unpack<K>(now, lane, j.k, L, w);
+          const device float* x = xb + 16 * r + r0;
+          const float2 lo = *reinterpret_cast<const device float2*>(x);
+          const float2 hi = *reinterpret_cast<const device float2*>(x + 8);
+          part[0][0] = fma(float(w[3]), hi.y, fma(float(w[2]), hi.x, fma(float(w[1]), lo.y, fma(float(w[0]), lo.x, part[0][0]))));
+          part[1][0] = fma(float(w[7]), hi.y, fma(float(w[6]), hi.x, fma(float(w[5]), lo.y, fma(float(w[4]), lo.x, part[1][0]))));
+        }
+        run = later;
+        const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+        total[0][0] = fma(s, part[0][0], total[0][0]);
+        total[1][0] = fma(s, part[1][0], total[1][0]);
+      }
+    } else {
+      for (uint ib = 0; ib < j.blocks; ++ib) {
+        threadgroup float* tile = (ib & 1) ? zs : xs;
+        for (uint i = tid; i < 128; i += 256) {
+          tile[i] = rows > 0
+              ? tf_exlr8_v4_activation(j.k, X[ulong(j.count ? members[j.members] >> 16 : 0u) * a.x_stride + j.x_col + ib * 128 + i])
+              : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        part[0][0] = part[1][0] = 0.0f;
+        const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
+        for (uint r = 0; r < 8; ++r) {
+          const uint3 now = next;
+          next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+          typename TfExlr8Weight<K>::Type w[8];
+          tf_exlr8_job_unpack<K>(now, lane, j.k, L, w);
+          const threadgroup float* x = tile + 16 * r + r0;
+          const float2 lo = *reinterpret_cast<const threadgroup float2*>(x);
+          const float2 hi = *reinterpret_cast<const threadgroup float2*>(x + 8);
+          part[0][0] = fma(float(w[3]), hi.y, fma(float(w[2]), hi.x, fma(float(w[1]), lo.y, fma(float(w[0]), lo.x, part[0][0]))));
+          part[1][0] = fma(float(w[7]), hi.y, fma(float(w[6]), hi.x, fma(float(w[5]), lo.y, fma(float(w[4]), lo.x, part[1][0]))));
+        }
+        run = later;
+        const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+        total[0][0] = fma(s, part[0][0], total[0][0]);
+        total[1][0] = fma(s, part[1][0], total[1][0]);
       }
     }
-    run = later;
-    // The input block's scale goes on its partial sums, between 128-wide stages.
-    const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
-    for (uint i = 0; i < R; ++i) {
-      total[0][i] = fma(s, part[0][i], total[0][i]);
-      total[1][i] = fma(s, part[1][i], total[1][i]);
+  } else {
+    for (uint ib = 0; ib < j.blocks; ++ib) {
+      threadgroup float* tile = alternate && (ib & 1) ? zs : xs;
+      for (uint i = tid; i < R * 128; i += 256) {
+        const uint rr = i / 128;
+        tile[i] = rr < rows
+            ? tf_exlr8_v4_activation(j.k, X[ulong(j.count ? members[j.members + rr] >> 16 : rr) * a.x_stride + j.x_col + ib * 128 + i % 128])
+            : 0.0f;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = 0; i < R; ++i) part[0][i] = part[1][i] = 0.0f;
+      const device uchar* later = ib + 1 < j.blocks ? W + bases[j.base + ib + 1] : run;
+      for (uint r = 0; r < 8; ++r) {
+        const uint3 now = next;
+        next = tf_exlr8_job_words<K>(reinterpret_cast<const device uint*>((r < 7 ? run + (8 * r + 8) * TB : later) + sg * TB), lane, L);
+        typename TfExlr8Weight<K>::Type w[8];
+        tf_exlr8_job_unpack<K>(now, lane, j.k, L, w);
+        for (uint i = 0; i < R; ++i) {
+          const threadgroup float* x = tile + i * 128 + 16 * r + r0;
+          const float2 lo = *reinterpret_cast<const threadgroup float2*>(x);
+          const float2 hi = *reinterpret_cast<const threadgroup float2*>(x + 8);
+          part[0][i] = fma(float(w[3]), hi.y, fma(float(w[2]), hi.x, fma(float(w[1]), lo.y, fma(float(w[0]), lo.x, part[0][i]))));
+          part[1][i] = fma(float(w[7]), hi.y, fma(float(w[6]), hi.x, fma(float(w[5]), lo.y, fma(float(w[4]), lo.x, part[1][i]))));
+        }
+      }
+      run = later;
+      // The input block's scale goes on its partial sums, between 128-wide stages.
+      const float s = j.in_scale == TF_NONE ? 1.0f : float(halves[j.in_scale + ib]);
+      for (uint i = 0; i < R; ++i) {
+        total[0][i] = fma(s, part[0][i], total[0][i]);
+        total[1][i] = fma(s, part[1][i], total[1][i]);
+      }
+      if (!alternate) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (!alternate) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (alternate) zs = (j.blocks & 1) ? zs : xs;
   for (uint i = 0; i < R; ++i) {

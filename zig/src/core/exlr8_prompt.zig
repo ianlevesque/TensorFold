@@ -12,6 +12,7 @@ pub const job_rows = 32;
 
 pub const Pipelines = struct {
     prompt: mtl.Pipeline,
+    nax: mtl.Pipeline,
     dense: mtl.Pipeline,
 
     fn library(gpa: std.mem.Allocator, device: mtl.Device, parts: []const []const u8) !mtl.Library {
@@ -30,13 +31,18 @@ pub const Pipelines = struct {
         const ld = try library(gpa, device, &.{ sources.core_exlr8_dense, sources.core_exlr8_dense_prompt });
         defer ld.deinit();
         const p = try mtl.Pipeline.init(device, lt, "tf_exlr8_prompt", false);
+        errdefer p.deinit();
+        const nax = try mtl.Pipeline.init(device, lt, "tf_exlr8_prompt_nax", false);
+        errdefer nax.deinit();
         const d = try mtl.Pipeline.init(device, ld, "tf_exlr8_dense_prompt", false);
-        if (p.simdWidth() != 32 or p.maxThreads() < 256 or d.maxThreads() < 64) return error.UnsupportedExlr8Pipeline;
-        return .{ .prompt = p, .dense = d };
+        if (p.simdWidth() != 32 or p.maxThreads() < 256 or nax.simdWidth() != 32 or nax.maxThreads() < 256 or d.maxThreads() < 64)
+            return error.UnsupportedExlr8Pipeline;
+        return .{ .prompt = p, .nax = nax, .dense = d };
     }
 
     pub fn deinit(p: *Pipelines) void {
         p.prompt.deinit();
+        p.nax.deinit();
         p.dense.deinit();
     }
 };
@@ -46,8 +52,8 @@ pub fn tiles(rows: usize) usize {
     return (rows + job_rows - 1) / job_rows;
 }
 
-fn bind(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, rows: usize, x_stride: usize, y_stride: usize, y_f32: bool, members: ?op.Ref) void {
-    e.setPipeline(p.prompt);
+fn bindPipe(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, rows: usize, x_stride: usize, y_stride: usize, y_f32: bool, members: ?op.Ref) void {
+    e.setPipeline(pipe);
     e.setBuffer(x.buf, x.off, 0);
     e.setBuffer(t.weights, 0, 1);
     e.setBuffer(t.bases, 0, 2);
@@ -60,6 +66,10 @@ fn bind(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: 
     e.setBuffer(m.buf, m.off, 8);
 }
 
+fn bind(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, rows: usize, x_stride: usize, y_stride: usize, y_f32: bool, members: ?op.Ref) void {
+    bindPipe(p.prompt, e, x, t, y, rows, x_stride, y_stride, y_f32, members);
+}
+
 /// `t.count` jobs over member rows (32 a job), or over the window's `rows` 32 at a time without members, x into y.
 pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, rows: usize, x_stride: usize, y_stride: usize, y_f32: bool, members: ?op.Ref) !void {
     if (t.count == 0 or rows == 0 or t.jobs.length() < t.jobs_off + t.count * @sizeOf(job.Job)) return error.InvalidExlr8Jobs;
@@ -67,9 +77,22 @@ pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Table
     e.dispatchGroups(.{ .width = t.count, .height = if (members == null) tiles(rows) else 1 }, .{ .width = 256 });
 }
 
+/// `encode` on NAX Tensor Units (including EXLR8 v4 pmcgx E4M3 `0x10200u`).
+pub fn encodeNax(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, rows: usize, x_stride: usize, y_stride: usize, y_f32: bool, members: ?op.Ref) !void {
+    if (t.count == 0 or rows == 0 or t.jobs.length() < t.jobs_off + t.count * @sizeOf(job.Job)) return error.InvalidExlr8Jobs;
+    bindPipe(p.nax, e, x, t, y, rows, x_stride, y_stride, y_f32, members);
+    e.dispatchGroups(.{ .width = t.count, .height = if (members == null) tiles(rows) else 1 }, .{ .width = 256 });
+}
+
 /// `encode` over member jobs with the job count read on the GPU (three u32 at `args`).
 pub fn encodeIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, x_stride: usize, y_stride: usize, y_f32: bool, members: op.Ref, args: op.Ref) void {
     bind(p, e, x, t, y, job_rows, x_stride, y_stride, y_f32, members);
+    e.dispatchIndirect(args.buf, args.off, .{ .width = 256 });
+}
+
+/// `encodeNax` over member jobs with the job count read on the GPU (three u32 at `args`).
+pub fn encodeNaxIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x: op.Ref, t: op.Tables, y: op.Ref, x_stride: usize, y_stride: usize, y_f32: bool, members: op.Ref, args: op.Ref) void {
+    bindPipe(p.nax, e, x, t, y, job_rows, x_stride, y_stride, y_f32, members);
     e.dispatchIndirect(args.buf, args.off, .{ .width = 256 });
 }
 
