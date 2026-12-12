@@ -95,3 +95,168 @@ template [[host_name("k3_slice_out_bf16")]] kernel void k3_slice_out<bfloat>(dev
     constant RowsArgs&, constant uint&, uint2);
 template [[host_name("k3_slice_out_f32")]] kernel void k3_slice_out<float>(device const float*, device float*,
     constant RowsArgs&, constant uint&, uint2);
+
+// Single-pass 8-simdgroup coalesced MMA (K % 64 == 0, N % 32 == 0): sg 0..7 run slices 0..7 in 128B-coalesced W loads,
+// then fold the exact ((c0+c1)+(c2+c3))+((c4+c5)+(c6+c7)) tree in threadgroup SRAM with 0 B of P[8] DRAM traffic.
+constant constexpr uint CLD = 24;
+
+template <typename OutT>
+kernel void k3_coalesced_rows(device const bfloat* X [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                              device OutT* Y [[buffer(2)]], constant RowsArgs& a [[buffer(3)]],
+                              uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup uchar tg_raw[24576];
+  threadgroup bfloat* ws_all = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+  threadgroup bfloat* xs_all = ws_all + 8 * 32 * CLD;
+  threadgroup float* ps = reinterpret_cast<threadgroup float*>(tg_raw);
+
+  const uint n0 = tg.x * 32, r0 = tg.y * 32;
+  if (n0 >= a.N || r0 >= a.rows) return;
+  const uint ks = a.K / 8, steps_t = ks / 8;
+  const uint ld_row = tid / 8, ld_s = tid % 8;
+
+  simdgroup_float8x8 acc[4][4];
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+  for (uint t0 = 0; t0 < steps_t; t0 += 2) {
+    const bool has_t1 = (t0 + 1) < steps_t;
+    device const bfloat* wr = W + ulong(n0 + ld_row) * a.w_stride;
+    threadgroup bfloat* wd = ws_all + (ld_s * 32 + ld_row) * CLD;
+    *(threadgroup uint4*)wd = *(device const uint4*)(wr + (8 * t0 + ld_s) * 8);
+    if (has_t1) *(threadgroup uint4*)(wd + 8) = *(device const uint4*)(wr + (8 * (t0 + 1) + ld_s) * 8);
+
+    threadgroup bfloat* xd = xs_all + (ld_s * 32 + ld_row) * CLD;
+    if (r0 + ld_row < a.rows) {
+      device const bfloat* xr = X + ulong(r0 + ld_row) * a.x_stride + ld_s * ks + 8 * t0;
+      *(threadgroup uint4*)xd = *(device const uint4*)xr;
+      if (has_t1) *(threadgroup uint4*)(xd + 8) = *(device const uint4*)(xr + 8);
+    } else {
+      *(threadgroup uint4*)xd = uint4(0);
+      if (has_t1) *(threadgroup uint4*)(xd + 8) = uint4(0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup const bfloat* ws_sg = ws_all + sg * 32 * CLD;
+    threadgroup const bfloat* xs_sg = xs_all + sg * 32 * CLD;
+    const uint n_kk = has_t1 ? 2u : 1u;
+    for (uint kk = 0; kk < n_kk; ++kk) {
+      simdgroup_bfloat8x8 wa[4], xb[4];
+      for (int i = 0; i < 4; ++i) simdgroup_load(wa[i], ws_sg + (8 * i) * CLD + 8 * kk, CLD);
+      for (int j = 0; j < 4; ++j) simdgroup_load(xb[j], xs_sg + (8 * j) * CLD + 8 * kk, CLD, ulong2(0, 0), true);
+      for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], wa[i], xb[j], acc[i][j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const uint2 at = k3_frag_at(lane);
+  for (int i_half = 0; i_half < 2; ++i_half) {
+    if (i_half == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int ii = 0; ii < 2; ++ii) {
+      const int i = 2 * i_half + ii;
+      for (int j = 0; j < 4; ++j) {
+        const uint wr_l = uint(8 * ii) + at.x, tr_l = uint(8 * j) + at.y;
+        const auto el = acc[i][j].thread_elements();
+        ps[sg * 512 + (tr_l + 0) * 16 + wr_l] = el[0];
+        ps[sg * 512 + (tr_l + 1) * 16 + wr_l] = el[1];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 512; idx += 256) {
+      const uint tr_l = idx / 16, wr_l = idx % 16;
+      if (r0 + tr_l < a.rows) {
+        const float v = ((ps[0 * 512 + idx] + ps[1 * 512 + idx]) + (ps[2 * 512 + idx] + ps[3 * 512 + idx])) +
+                        ((ps[4 * 512 + idx] + ps[5 * 512 + idx]) + (ps[6 * 512 + idx] + ps[7 * 512 + idx]));
+        Y[ulong(r0 + tr_l) * a.y_stride + n0 + uint(16 * i_half) + wr_l] = OutT(v);
+      }
+    }
+  }
+}
+
+template [[host_name("k3_coalesced_rows_bf16")]] kernel void k3_coalesced_rows<bfloat>(
+    device const bfloat*, device const bfloat*, device bfloat*, constant RowsArgs&, uint2, uint, uint, uint);
+template [[host_name("k3_coalesced_rows_f32")]] kernel void k3_coalesced_rows<float>(
+    device const bfloat*, device const bfloat*, device float*, constant RowsArgs&, uint2, uint, uint, uint);
+
+// Single-pass 8-simdgroup coalesced GLU (16 gate + 16 up cols x 32 rows per TG; K % 64 == 0, N % 16 == 0).
+kernel void k3_coalesced_glu(device const bfloat* X [[buffer(0)]], device const bfloat* G [[buffer(1)]],
+                             device const bfloat* U [[buffer(2)]], device bfloat* Y [[buffer(3)]],
+                             constant RowsArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup uchar tg_raw[24576];
+  threadgroup bfloat* ws_all = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+  threadgroup bfloat* xs_all = ws_all + 8 * 32 * CLD;
+  threadgroup float* ps = reinterpret_cast<threadgroup float*>(tg_raw);
+
+  const uint n0 = tg.x * 16, r0 = tg.y * 32;
+  if (n0 >= a.N || r0 >= a.rows) return;
+  const uint ks = a.K / 8, steps_t = ks / 8;
+  const uint ld_row = tid / 8, ld_s = tid % 8;
+
+  simdgroup_float8x8 acc[4][4];
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+  for (uint t0 = 0; t0 < steps_t; t0 += 2) {
+    const bool has_t1 = (t0 + 1) < steps_t;
+    device const bfloat* wr = ld_row < 16 ? (G + ulong(n0 + ld_row) * a.w_stride)
+                                          : (U + ulong(n0 + ld_row - 16) * a.w_stride);
+    threadgroup bfloat* wd = ws_all + (ld_s * 32 + ld_row) * CLD;
+    *(threadgroup uint4*)wd = *(device const uint4*)(wr + (8 * t0 + ld_s) * 8);
+    if (has_t1) *(threadgroup uint4*)(wd + 8) = *(device const uint4*)(wr + (8 * (t0 + 1) + ld_s) * 8);
+
+    threadgroup bfloat* xd = xs_all + (ld_s * 32 + ld_row) * CLD;
+    if (r0 + ld_row < a.rows) {
+      device const bfloat* xr = X + ulong(r0 + ld_row) * a.x_stride + ld_s * ks + 8 * t0;
+      *(threadgroup uint4*)xd = *(device const uint4*)xr;
+      if (has_t1) *(threadgroup uint4*)(xd + 8) = *(device const uint4*)(xr + 8);
+    } else {
+      *(threadgroup uint4*)xd = uint4(0);
+      if (has_t1) *(threadgroup uint4*)(xd + 8) = uint4(0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup const bfloat* ws_sg = ws_all + sg * 32 * CLD;
+    threadgroup const bfloat* xs_sg = xs_all + sg * 32 * CLD;
+    const uint n_kk = has_t1 ? 2u : 1u;
+    for (uint kk = 0; kk < n_kk; ++kk) {
+      simdgroup_bfloat8x8 wa[4], xb[4];
+      for (int i = 0; i < 4; ++i) simdgroup_load(wa[i], ws_sg + (8 * i) * CLD + 8 * kk, CLD);
+      for (int j = 0; j < 4; ++j) simdgroup_load(xb[j], xs_sg + (8 * j) * CLD + 8 * kk, CLD, ulong2(0, 0), true);
+      for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], wa[i], xb[j], acc[i][j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const uint2 at = k3_frag_at(lane);
+  float g_hold[2] = {0.0f, 0.0f};
+  for (int i_half = 0; i_half < 2; ++i_half) {
+    if (i_half == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int ii = 0; ii < 2; ++ii) {
+      const int i = 2 * i_half + ii;
+      for (int j = 0; j < 4; ++j) {
+        const uint wr_l = uint(8 * ii) + at.x, tr_l = uint(8 * j) + at.y;
+        const auto el = acc[i][j].thread_elements();
+        ps[sg * 512 + (tr_l + 0) * 16 + wr_l] = el[0];
+        ps[sg * 512 + (tr_l + 1) * 16 + wr_l] = el[1];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint sub = 0; sub < 2; ++sub) {
+      const uint idx = tid + 256 * sub;
+      const float v = ((ps[0 * 512 + idx] + ps[1 * 512 + idx]) + (ps[2 * 512 + idx] + ps[3 * 512 + idx])) +
+                      ((ps[4 * 512 + idx] + ps[5 * 512 + idx]) + (ps[6 * 512 + idx] + ps[7 * 512 + idx]));
+      if (i_half == 0) {
+        g_hold[sub] = float(bfloat(v));
+      } else {
+        const uint tr_l = idx / 16, wr_l = idx % 16;
+        if (r0 + tr_l < a.rows) {
+          Y[ulong(r0 + tr_l) * a.y_stride + n0 + wr_l] = bfloat(k3_situ(g_hold[sub], float(bfloat(v)), a.beta, a.lin));
+        }
+      }
+    }
+  }
+}

@@ -1,5 +1,8 @@
 // MLA in absorbed form (NoPE): latent cache rows, q into latent space, split-key attention, merge, W_uv and gate.
 #include "kimi_common.h"
+#if __METAL_VERSION__ >= 400
+#include "../nax.h"
+#endif
 
 constant constexpr uint LAT = 512, ROPE = 64, KEY = LAT + ROPE, NOPE = 128, VD = 128, QD = NOPE + ROPE;
 constant constexpr uint SPLITS = 16, TILE = 16;
@@ -363,3 +366,166 @@ kernel void k3_mla_merge_sparse(device const float* partial [[buffer(0)]], devic
   }
   for (int i = 0; i < 2; ++i) olat[(r * a.heads + hl) * LAT + 2 * t + i] = acc[i] / L;
 }
+
+#if __METAL_VERSION__ >= 400
+// M5 NAX Tensor Unit batched q -> qlat [rows, heads, 512] for rows >= 32.
+kernel void k3_mla_qlat_nax(device const bfloat* q [[buffer(0)]], device const bfloat* kvb [[buffer(1)]],
+                            device float* qlat [[buffer(2)]], constant MlaArgs& a [[buffer(3)]],
+                            uint3 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup uchar tg_raw[17408];
+  threadgroup bfloat* qs = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+  threadgroup bfloat* ws = qs + 32 * 24;
+  const uint c_base = tg.x * 128u, r0 = tg.y * 32u, hl = tg.z;
+  if (c_base >= LAT || r0 >= a.rows || hl >= a.heads) return;
+  device const bfloat* wk_head = kvb + ulong(a.head0 + hl) * (NOPE + VD) * LAT;
+  const short2 home = tfp::frag_home(ushort(lane));
+  tfp::frag<float> acc[2] = {tfp::frag<float>(0.0f), tfp::frag<float>(0.0f)};
+  for (uint d0 = 0; d0 < NOPE; d0 += 16u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < 32u * 16u; i += 256u) {
+      const uint rr = i / 16u, dd = i % 16u;
+      qs[rr * 24 + dd] = (r0 + rr < a.rows) ? q[ulong(r0 + rr) * a.q_stride + hl * QD + d0 + dd] : bfloat(0.0f);
+    }
+    for (uint i = t; i < 16u * 128u; i += 256u) {
+      const uint dd = i / 128u, cc128 = i % 128u;
+      const uint sg_c = cc128 / 16u, cc = cc128 % 16u;
+      ws[(sg_c * 16u + cc) * 24u + dd] = wk_head[ulong(d0 + dd) * LAT + c_base + cc128];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tfp::frag<bfloat> wt, x0, x1;
+    tfp::frag_get_tg(wt, ws + sg * 16u * 24u, 24, 0, 0, home);
+    tfp::frag_get_tg(x0, qs, 24, 0, 0, home);
+    tfp::frag_get_tg(x1, qs, 24, 16, 0, home);
+    tfp::mma_16x32<false, true>(acc[0], acc[1], wt, x0, x1);
+  }
+  for (uint h = 0; h < 2u; ++h) {
+    for (short e = 0; e < 8; ++e) {
+      const uint cc = c_base + sg * 16u + uint(home.y) + uint(e >> 2) * 8u;
+      const uint rr = r0 + 16u * h + uint(home.x) + uint(e & 3);
+      if (rr < a.rows) qlat[(ulong(rr) * a.heads + hl) * LAT + cc] = acc[h][e];
+    }
+  }
+}
+
+// M5 NAX Tensor Unit batched olat * W_uv^T * sigmoid(gate) -> y [rows, heads * 128] for rows >= 32.
+kernel void k3_mla_uv_nax(device const float* olat [[buffer(0)]], device const bfloat* kvb [[buffer(1)]],
+                          device const bfloat* gate [[buffer(2)]], device bfloat* y [[buffer(3)]],
+                          constant MlaArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                          uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup uchar tg_raw[17408];
+  threadgroup bfloat* os = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+  const uint r0 = tg.x * 32u, hl = tg.y, v0 = sg * 16u;
+  if (r0 >= a.rows || hl >= a.heads) return;
+  device const bfloat* wv_head = kvb + (ulong(a.head0 + hl) * (NOPE + VD) + NOPE) * LAT;
+  const short2 home = tfp::frag_home(ushort(lane));
+  tfp::frag<float> acc[2] = {tfp::frag<float>(0.0f), tfp::frag<float>(0.0f)};
+  for (uint c0 = 0; c0 < LAT; c0 += 16u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < 32u * 16u; i += 256u) {
+      const uint rr = i / 16u, cc = i % 16u;
+      os[rr * 24 + cc] = (r0 + rr < a.rows) ? bfloat(olat[(ulong(r0 + rr) * a.heads + hl) * LAT + c0 + cc]) : bfloat(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tfp::frag<bfloat> wt, x0, x1;
+    tfp::frag_get(wt, wv_head, int(LAT), int(v0), int(c0), home);
+    tfp::frag_get_tg(x0, os, 24, 0, 0, home);
+    tfp::frag_get_tg(x1, os, 24, 16, 0, home);
+    tfp::mma_16x32<false, true>(acc[0], acc[1], wt, x0, x1);
+  }
+  for (uint h = 0; h < 2u; ++h) {
+    for (short e = 0; e < 8; ++e) {
+      const uint vv = v0 + uint(home.y) + uint(e >> 2) * 8u;
+      const uint rr = r0 + 16u * h + uint(home.x) + uint(e & 3);
+      if (rr < a.rows) {
+        const uint col = hl * VD + vv;
+        const float g = float(bfloat(k3_sigmoid(float(gate[ulong(rr) * a.gate_stride + col]))));
+        y[ulong(rr) * a.out_stride + col] = bfloat(float(bfloat(acc[h][e])) * g);
+      }
+    }
+  }
+}
+
+// M5 NAX Tensor Unit batched DSA indexer scores: 8 query rows (1/simdgroup) x 32 cached keys per TG, causal-pruned, 0-barrier head sum.
+kernel void k3_dsa_scores_nax(device const bfloat* dq [[buffer(0)]], device const bfloat* dw [[buffer(1)]],
+                              device const MlaRow* rows [[buffer(2)]], device float* score [[buffer(3)]],
+                              constant DsaArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                              uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup uchar tg_raw[17408];
+  threadgroup bfloat* ks = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+  const uint k0 = tg.x * 32u, r0 = tg.y * 8u;
+  if (r0 >= a.rows) return;
+  const uint slot0 = rows[r0].slot;
+  uint tile_max_pos = 0u, slot0_max_pos = 0u;
+  const uint r_end = min(r0 + 8u, a.rows);
+  for (uint rr = r0; rr < r_end; ++rr) {
+    tile_max_pos = max(tile_max_pos, rows[rr].pos);
+    if (rows[rr].slot == slot0) slot0_max_pos = max(slot0_max_pos, rows[rr].pos);
+  }
+  if (k0 > tile_max_pos) return;
+
+  device const bfloat* cache0 = a.cache + ulong(slot0) * a.slot_keys * DSA_D;
+  for (uint i = t; i < 32u * DSA_D; i += 256u) {
+    const uint kk = i / DSA_D, dd = i % DSA_D;
+    ks[kk * 136u + dd] = (k0 + kk <= slot0_max_pos) ? cache0[ulong(k0 + kk) * DSA_D + dd] : bfloat(0.0f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint r = r0 + sg;
+  if (r >= a.rows) return;
+  const MlaRow row = rows[r];
+  if (k0 > row.pos) return;
+
+  const short2 home = tfp::frag_home(ushort(lane));
+  device const bfloat* dq_r = dq + ulong(r) * (DSA_H * DSA_D);
+  tfp::frag<float> acc_h0[2] = {tfp::frag<float>(0.0f), tfp::frag<float>(0.0f)};
+  tfp::frag<float> acc_h1[2] = {tfp::frag<float>(0.0f), tfp::frag<float>(0.0f)};
+
+  if (row.slot == slot0) {
+    for (int d = 0; d < int(DSA_D); d += 16) {
+      tfp::frag<bfloat> q0, q1, k_lo, k_hi;
+      tfp::frag_get(q0, dq_r, int(DSA_D), 0, d, home);
+      tfp::frag_get(q1, dq_r, int(DSA_D), 16, d, home);
+      tfp::frag_get_tg(k_lo, ks, 136, 0, d, home);
+      tfp::frag_get_tg(k_hi, ks, 136, 16, d, home);
+      tfp::mma_16x32<false, true>(acc_h0[0], acc_h0[1], q0, k_lo, k_hi);
+      tfp::mma_16x32<false, true>(acc_h1[0], acc_h1[1], q1, k_lo, k_hi);
+    }
+  } else {
+    device const bfloat* cache_r = a.cache + ulong(row.slot) * a.slot_keys * DSA_D;
+    const int n_vis = int(row.pos + 1u);
+    for (int d = 0; d < int(DSA_D); d += 16) {
+      tfp::frag<bfloat> q0, q1, k_lo, k_hi;
+      tfp::frag_get(q0, dq_r, int(DSA_D), 0, d, home);
+      tfp::frag_get(q1, dq_r, int(DSA_D), 16, d, home);
+      tfp::frag_get_in(k_lo, cache_r, int(DSA_D), int(k0), d, home, n_vis, int(DSA_D));
+      tfp::frag_get_in(k_hi, cache_r, int(DSA_D), int(k0 + 16u), d, home, n_vis, int(DSA_D));
+      tfp::mma_16x32<false, true>(acc_h0[0], acc_h0[1], q0, k_lo, k_hi);
+      tfp::mma_16x32<false, true>(acc_h1[0], acc_h1[1], q1, k_lo, k_hi);
+    }
+  }
+
+  const uint h0 = uint(home.y);
+  const float w0 = float(dw[ulong(r) * DSA_H + h0]) * a.head_scale;
+  const float w1 = float(dw[ulong(r) * DSA_H + h0 + 8u]) * a.head_scale;
+  const float w2 = float(dw[ulong(r) * DSA_H + h0 + 16u]) * a.head_scale;
+  const float w3 = float(dw[ulong(r) * DSA_H + h0 + 24u]) * a.head_scale;
+  for (uint hk = 0; hk < 2u; ++hk) {
+    for (short ce = 0; ce < 4; ++ce) {
+      float s = w0 * max(acc_h0[hk][ce] * a.key_scale, 0.0f);
+      s = fma(w1, max(acc_h0[hk][4 + ce] * a.key_scale, 0.0f), s);
+      s = fma(w2, max(acc_h1[hk][ce] * a.key_scale, 0.0f), s);
+      s = fma(w3, max(acc_h1[hk][4 + ce] * a.key_scale, 0.0f), s);
+      s += simd_shuffle_xor(s, ushort(2));
+      s += simd_shuffle_xor(s, ushort(4));
+      s += simd_shuffle_xor(s, ushort(16));
+      const uint kk = k0 + 16u * hk + uint(home.x) + uint(ce);
+      if ((lane & 22u) == 0u && kk <= row.pos) {
+        score[ulong(r) * a.score_stride + kk] = s;
+      }
+    }
+  }
+}
+#endif

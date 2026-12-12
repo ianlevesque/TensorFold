@@ -202,7 +202,13 @@ fn benchExlr8(a: A, io: std.Io, gpu: *Gpu, dir: []const u8) !void {
                     .dt_bias = k3.kernels.addr(c_in.w.dt_bias.ref),
                     .o_norm = k3.kernels.addr(c_in.w.o_norm.ref),
                 };
-                c_in.x.k.kdaRound(enc.*, c_in.x.sc.ref("proj"), c_in.x.sc.ref("f"), c_in.x.sc.ref("braw"), c_in.x.sc.ref("g2"), c_in.x.sc.ref("y"), c_in.x.sc.ref("kseg"), c_in.x.sc.nseg, c_in.x.st.kdaState(1), kw, .{ .heads = nh, .head0 = kh.lo, .proj_stride = 3 * W, .gate_stride = W, .out_stride = W, .log_rows = c_in.x.st.limits.log_rows, .lower_bound = cfg.lower_bound, .eps = cfg.eps });
+                const ka = k3.kernels.KdaArgs{ .heads = nh, .head0 = kh.lo, .proj_stride = 3 * W, .gate_stride = W, .out_stride = W, .log_rows = c_in.x.st.limits.log_rows, .lower_bound = cfg.lower_bound, .eps = cfg.eps };
+                const seg0 = c_in.x.sc.kseg.slice(k3.kernels.KdaSeg, 1)[0];
+                if (c_in.x.sc.nseg == 1 and c_in.x.sc.rows >= 32 and seg0.kept == 0 and (seg0.flags & k3.kernels.seg_commit) != 0) {
+                    c_in.x.k.kdaRoundFast(enc.*, c_in.x.sc.ref("proj"), c_in.x.sc.ref("f"), c_in.x.sc.ref("braw"), c_in.x.sc.ref("g2"), c_in.x.sc.ref("y"), c_in.x.sc.ref("kseg"), c_in.x.sc.ref("qlat"), c_in.x.sc.ref("olat"), c_in.x.sc.rows, c_in.x.st.kdaState(1), kw, ka);
+                } else {
+                    c_in.x.k.kdaRound(enc.*, c_in.x.sc.ref("proj"), c_in.x.sc.ref("f"), c_in.x.sc.ref("braw"), c_in.x.sc.ref("g2"), c_in.x.sc.ref("y"), c_in.x.sc.ref("kseg"), c_in.x.sc.nseg, c_in.x.st.kdaState(1), kw, ka);
+                }
             }
         }.run);
 

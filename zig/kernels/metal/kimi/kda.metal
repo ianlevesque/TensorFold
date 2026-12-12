@@ -156,3 +156,128 @@ kernel void k3_kda(device const bfloat* proj [[buffer(0)]], device const bfloat*
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+// Fast 3-stage parallel KDA prefill (single committed segment, kept == 0, rows >= 32):
+// Stage 1: per-head conv1d + SiLU + q/k L2-norm + decay/beta into idle MLA scratch buffers (buf_qk, buf_vab).
+kernel void k3_kda_prep(device const bfloat* proj [[buffer(0)]], device const bfloat* fgate [[buffer(1)]],
+                        device const bfloat* braw [[buffer(2)]], device const KdaSeg* segs [[buffer(3)]],
+                        device float* buf_qk [[buffer(4)]], device float* buf_vab [[buffer(5)]],
+                        constant KdaState& base [[buffer(6)]], constant KdaWeights& w [[buffer(7)]],
+                        constant KdaArgs& a [[buffer(8)]], uint hl [[threadgroup_position_in_grid]],
+                        uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tq[D], tk[D];
+  const uint h = a.head0 + hl, W = a.heads * D;
+  const KdaSeg seg = segs[0];
+  device bfloat* conv = base.conv + seg.slot * 9 * W;
+  const ulong rows_w = ulong(seg.rows) * W;
+
+  uint ch[2];
+  float cw[2][TAPS], win[2][TAPS - 1];
+  const uint nch = t < 128 ? 2 : 1;
+  for (uint c = 0; c < nch; ++c) {
+    const uint lc = t + 256 * c, part3 = lc / D, d = lc % D;
+    ch[c] = part3 * W + hl * D + d;
+    device const float* cwp = (part3 == 0 ? w.conv_q : part3 == 1 ? w.conv_k : w.conv_v) + (h * D + d) * TAPS;
+    for (uint j = 0; j < TAPS; ++j) cw[c][j] = cwp[j];
+    for (uint j = 0; j < TAPS - 1; ++j) win[c][j] = float(conv[j * 3 * W + ch[c]]);
+  }
+  const float A = precise::exp(w.A_log[h]);
+  for (uint r = 0; r < seg.rows; ++r) {
+    const uint row = seg.first + r;
+    const ulong base_idx = (ulong(r) * a.heads + hl) * D;
+    for (uint c = 0; c < nch; ++c) {
+      const float x = float(proj[ulong(row) * a.proj_stride + ch[c]]);
+      float acc = win[c][0] * cw[c][0];
+      acc = fma(win[c][1], cw[c][1], acc);
+      acc = fma(win[c][2], cw[c][2], acc);
+      acc = fma(x, cw[c][3], acc);
+      const float act = float(bfloat(acc * k3_sigmoid(acc)));
+      const uint lc = t + 256 * c;
+      if (lc < D) tq[lc] = act;
+      else if (lc < 2 * D) tk[lc - D] = act;
+      else buf_vab[base_idx + (lc - 2 * D)] = act;
+      win[c][0] = win[c][1], win[c][1] = win[c][2], win[c][2] = x;
+    }
+    if (t < D) {
+      const float g = float(fgate[ulong(row) * a.gate_stride + hl * D + t]) + w.dt_bias[h * D + t];
+      buf_vab[rows_w + base_idx + t] = precise::exp(a.lower_bound * k3_sigmoid(A * g));
+    }
+    if (t == 0) buf_vab[2 * rows_w + ulong(r) * a.heads + hl] = k3_sigmoid(float(braw[ulong(row) * a.heads + hl]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float qn[4], ssq = 0.0f;
+      for (int i = 0; i < 4; ++i) { qn[i] = tq[4 * lane + i]; ssq = fma(qn[i], qn[i], ssq); }
+      const float inv_q = 0.08838834764831845f / precise::sqrt(simd_sum(ssq) + 1e-6f);
+      for (int i = 0; i < 4; ++i) buf_qk[base_idx + 4 * lane + i] = qn[i] * inv_q;
+    } else if (sg == 1) {
+      float kn[4], ssk = 0.0f;
+      for (int i = 0; i < 4; ++i) { kn[i] = tk[4 * lane + i]; ssk = fma(kn[i], kn[i], ssk); }
+      const float inv_k = 1.0f / precise::sqrt(simd_sum(ssk) + 1e-6f);
+      for (int i = 0; i < 4; ++i) buf_qk[rows_w + base_idx + 4 * lane + i] = kn[i] * inv_k;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (uint c = 0; c < nch; ++c)
+    for (uint j = 0; j < TAPS - 1; ++j) conv[j * 3 * W + ch[c]] = bfloat(win[c][j]);
+}
+
+// Stage 2: 256 TGs (8 Dv-tiles x 32 heads, 4 simdgroups/TG = 4 value rows/simdgroup) with ZERO threadgroup_barriers!
+kernel void k3_kda_scan(device const float* buf_qk [[buffer(0)]], device const float* buf_vab [[buffer(1)]],
+                        device bfloat* y [[buffer(2)]], device const KdaSeg* segs [[buffer(3)]],
+                        constant KdaState& base [[buffer(4)]], constant KdaArgs& a [[buffer(5)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  const uint v0 = tg.x * 16 + sg * 4, hl = tg.y, W = a.heads * D;
+  if (v0 >= D || hl >= a.heads) return;
+  const KdaSeg seg = segs[0];
+  const ulong rows_w = ulong(seg.rows) * W;
+  device float* S = base.S + (ulong(seg.slot) * a.heads + hl) * D * D;
+  float st[4][4];
+  for (int j = 0; j < 4; ++j)
+    for (int i = 0; i < 4; ++i) st[j][i] = S[(v0 + j) * D + 4 * lane + i];
+
+  for (uint r = 0; r < seg.rows; ++r) {
+    const ulong base_idx = (ulong(r) * a.heads + hl) * D;
+    const float4 qn = *(device const float4*)(buf_qk + base_idx + 4 * lane);
+    const float4 kn = *(device const float4*)(buf_qk + rows_w + base_idx + 4 * lane);
+    const float4 av = *(device const float4*)(buf_vab + rows_w + base_idx + 4 * lane);
+    const float bt = buf_vab[2 * rows_w + ulong(r) * a.heads + hl];
+    device const float* tv = buf_vab + base_idx + v0;
+    for (int j = 0; j < 4; ++j) {
+      float p = 0.0f;
+      for (int i = 0; i < 4; ++i) p = fma(st[j][i] * av[i], kn[i], p);
+      const float u = (tv[j] - simd_sum(p)) * bt;
+      for (int i = 0; i < 4; ++i) st[j][i] = fma(kn[i], u, st[j][i] * av[i]);
+      float po = 0.0f;
+      for (int i = 0; i < 4; ++i) po = fma(st[j][i], qn[i], po);
+      const float oj = simd_sum(po);
+      if (lane == 0) y[ulong(seg.first + r) * a.out_stride + hl * D + v0 + j] = bfloat(oj);
+    }
+  }
+  for (int j = 0; j < 4; ++j)
+    for (int i = 0; i < 4; ++i) S[(v0 + j) * D + 4 * lane + i] = st[j][i];
+}
+
+// Stage 3: parallel in-place o_norm RMSNorm + sigmoid(g2) across all (row, head) pairs.
+kernel void k3_kda_onorm(device const bfloat* g2 [[buffer(0)]], device bfloat* y [[buffer(1)]],
+                         device const KdaSeg* segs [[buffer(2)]], constant KdaWeights& w [[buffer(3)]],
+                         constant KdaArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint hl = tg.x * 8 + sg;
+  const KdaSeg seg = segs[0];
+  if (hl >= a.heads || tg.y >= seg.rows) return;
+  const ulong row = seg.first + tg.y;
+  device bfloat* yr = y + row * a.out_stride + hl * D;
+  device const bfloat* gr = g2 + row * a.gate_stride + hl * D;
+  float o[4], ss = 0.0f;
+  for (int i = 0; i < 4; ++i) {
+    o[i] = float(yr[4 * lane + i]);
+    ss = fma(o[i], o[i], ss);
+  }
+  const float rstd = 1.0f / precise::sqrt(simd_sum(ss) / float(D) + a.eps);
+  for (int i = 0; i < 4; ++i) {
+    const uint v = 4 * lane + i;
+    yr[v] = bfloat(o[i] * rstd * w.o_norm[v] * k3_sigmoid(float(gr[v])));
+  }
+}

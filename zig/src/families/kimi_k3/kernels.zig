@@ -90,7 +90,7 @@ pub const fill_e8: u32 = 3;
 
 /// Rows a pass of the scalar row kernels; from `mma_rows` rows the MMA kernels give the same bits faster.
 const row_blocks = [_]u32{ 1, 2, 4, 8 };
-pub const mma_rows: u32 = 16;
+pub const mma_rows: u32 = 4;
 
 /// Floats in the MMA path's slice scratch for `rows` rows.
 pub fn partFloats(rows: u32) usize {
@@ -109,6 +109,9 @@ pub const Kernels = struct {
     slice_mma: mtl.Pipeline,
     slice_out_bf16: mtl.Pipeline,
     slice_out_f32: mtl.Pipeline,
+    coalesced_rows_bf16: mtl.Pipeline,
+    coalesced_rows_f32: mtl.Pipeline,
+    coalesced_glu: mtl.Pipeline,
     interleave: mtl.Pipeline,
     res_norm: mtl.Pipeline,
     rms_norm: mtl.Pipeline,
@@ -122,11 +125,17 @@ pub const Kernels = struct {
     xp_combine: mtl.Pipeline,
     xp_combine_f32: mtl.Pipeline,
     kda: mtl.Pipeline,
+    kda_prep: mtl.Pipeline,
+    kda_scan: mtl.Pipeline,
+    kda_onorm: mtl.Pipeline,
     mla_cache: mtl.Pipeline,
     mla_qlat: mtl.Pipeline,
     mla_attend: mtl.Pipeline,
     mla_merge: mtl.Pipeline,
     mla_uv: mtl.Pipeline,
+    mla_qlat_nax: ?mtl.Pipeline,
+    mla_uv_nax: ?mtl.Pipeline,
+    dsa_scores_nax: ?mtl.Pipeline,
     fill_bf16: mtl.Pipeline,
     fill_f32: mtl.Pipeline,
     fill_u8: mtl.Pipeline,
@@ -153,7 +162,11 @@ pub const Kernels = struct {
         var k: Kernels = undefined;
         const info = @typeInfo(Kernels).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            if (T == mtl.Pipeline) @field(k, name) = try mtl.Pipeline.init(device, lib, "k3_" ++ name, false);
+            if (T == mtl.Pipeline) {
+                @field(k, name) = try mtl.Pipeline.init(device, lib, "k3_" ++ name, false);
+            } else if (T == ?mtl.Pipeline) {
+                @field(k, name) = mtl.Pipeline.init(device, lib, "k3_" ++ name, false) catch null;
+            }
         }
         for (row_blocks, 0..) |rb, i| {
             var buf: [32]u8 = undefined;
@@ -172,7 +185,13 @@ pub const Kernels = struct {
     pub fn deinit(k: *Kernels) void {
         const info = @typeInfo(Kernels).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            if (T == mtl.Pipeline) @field(k, name).deinit() else for (&@field(k, name)) |*p| p.deinit();
+            if (T == mtl.Pipeline) {
+                @field(k, name).deinit();
+            } else if (T == ?mtl.Pipeline) {
+                if (@field(k, name)) |p| p.deinit();
+            } else {
+                for (&@field(k, name)) |*p| p.deinit();
+            }
         }
     }
 
@@ -183,9 +202,16 @@ pub const Kernels = struct {
 
     /// `rows` on the kernel chosen by `mma` (both give the same bits); shapes the MMA path cannot tile stay scalar.
     pub fn rowsBy(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, part: Ref, f32_out: bool, args: RowsArgs, mma: bool) void {
+        _ = part;
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
-        if (mma and a.K % 256 == 0 and a.N % 64 == 0) return k.sliced(e, x, w, null, y, part, f32_out, a);
+        if (mma and a.K % 64 == 0 and a.N % 32 == 0) {
+            e.setPipeline(if (f32_out) k.coalesced_rows_f32 else k.coalesced_rows_bf16);
+            bind(e, .{ x, w, y });
+            e.setValue(a, 3);
+            e.dispatchGroups(mtl.Size.of(a.N / 32, (a.rows + 31) / 32, 1), mtl.Size.of(256, 1, 1));
+            return;
+        }
         bind(e, .{ x, w, y });
         e.setPipeline(if (f32_out) k.rows_f32[rowBlock(a.rows)] else k.rows_bf16[rowBlock(a.rows)]);
         e.setValue(a, 3);
@@ -199,9 +225,16 @@ pub const Kernels = struct {
 
     /// `glu` on the kernel chosen by `mma` (both give the same bits).
     pub fn gluBy(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, g: Ref, u: Ref, y: Ref, part: Ref, args: RowsArgs, mma: bool) void {
+        _ = part;
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
-        if (mma and a.K % 256 == 0 and a.N % 32 == 0) return k.sliced(e, x, g, u, y, part, false, a);
+        if (mma and a.K % 64 == 0 and a.N % 16 == 0) {
+            e.setPipeline(k.coalesced_glu);
+            bind(e, .{ x, g, u, y });
+            e.setValue(a, 4);
+            e.dispatchGroups(mtl.Size.of(a.N / 16, (a.rows + 31) / 32, 1), mtl.Size.of(256, 1, 1));
+            return;
+        }
         bind(e, .{ x, g, u, y });
         e.setValue(a, 4);
         e.setPipeline(k.glus[rowBlock(a.rows)]);
@@ -332,6 +365,28 @@ pub const Kernels = struct {
         e.dispatchGroups(mtl.Size.of(a.heads, nseg, 1), mtl.Size.of(256, 1, 1));
     }
 
+    /// Parallel 3-stage KDA prefill across 256 Dv-sliced threadgroups when nseg == 1, kept == 0, commit, rows >= 32.
+    pub fn kdaRoundFast(k: *const Kernels, e: mtl.ComputeEncoder, proj: Ref, f: Ref, braw: Ref, g2: Ref, y: Ref, segs: Ref, buf_qk: Ref, buf_vab: Ref, rows_n: u32, s: KdaState, w: KdaWeights, a: KdaArgs) void {
+        e.setPipeline(k.kda_prep);
+        bind(e, .{ proj, f, braw, segs, buf_qk, buf_vab });
+        e.setValue(s, 6);
+        e.setValue(w, 7);
+        e.setValue(a, 8);
+        e.dispatchGroups(mtl.Size.of(a.heads, 1, 1), mtl.Size.of(256, 1, 1));
+
+        e.setPipeline(k.kda_scan);
+        bind(e, .{ buf_qk, buf_vab, y, segs });
+        e.setValue(s, 4);
+        e.setValue(a, 5);
+        e.dispatchGroups(mtl.Size.of(8, a.heads, 1), mtl.Size.of(128, 1, 1));
+
+        e.setPipeline(k.kda_onorm);
+        bind(e, .{ g2, y, segs });
+        e.setValue(w, 3);
+        e.setValue(a, 4);
+        e.dispatchGroups(mtl.Size.of((a.heads + 7) / 8, rows_n, 1), mtl.Size.of(256, 1, 1));
+    }
+
     pub fn mlaCache(k: *const Kernels, e: mtl.ComputeEncoder, kv: Ref, w: Ref, rows_ref: Ref, a: MlaArgs) void {
         e.setPipeline(k.mla_cache);
         bind(e, .{ kv, w, rows_ref });
@@ -340,6 +395,13 @@ pub const Kernels = struct {
     }
 
     pub fn mlaQlat(k: *const Kernels, e: mtl.ComputeEncoder, q: Ref, kvb: Ref, qlat: Ref, a: MlaArgs) void {
+        if (a.rows >= 32) if (k.mla_qlat_nax) |pipe| {
+            e.setPipeline(pipe);
+            bind(e, .{ q, kvb, qlat });
+            e.setValue(a, 3);
+            e.dispatchGroups(mtl.Size.of(4, (a.rows + 31) / 32, a.heads), mtl.Size.of(256, 1, 1));
+            return;
+        };
         e.setPipeline(k.mla_qlat);
         bind(e, .{ q, kvb, qlat });
         e.setValue(a, 3);
@@ -365,6 +427,13 @@ pub const Kernels = struct {
     }
 
     pub fn mlaUv(k: *const Kernels, e: mtl.ComputeEncoder, olat: Ref, kvb: Ref, gate: Ref, y: Ref, a: MlaArgs) void {
+        if (a.rows >= 32) if (k.mla_uv_nax) |pipe| {
+            e.setPipeline(pipe);
+            bind(e, .{ olat, kvb, gate, y });
+            e.setValue(a, 4);
+            e.dispatchGroups(mtl.Size.of((a.rows + 31) / 32, a.heads, 1), mtl.Size.of(256, 1, 1));
+            return;
+        };
         e.setPipeline(k.mla_uv);
         bind(e, .{ olat, kvb, gate, y });
         e.setValue(a, 4);
@@ -392,6 +461,13 @@ pub const Kernels = struct {
     }
 
     pub fn dsaScores(k: *const Kernels, e: mtl.ComputeEncoder, dq: Ref, dw: Ref, rows_ref: Ref, score: Ref, max_n: u32, a: DsaArgs) void {
+        if (a.rows >= 32) if (k.dsa_scores_nax) |pipe| {
+            e.setPipeline(pipe);
+            bind(e, .{ dq, dw, rows_ref, score });
+            e.setValue(a, 4);
+            e.dispatchGroups(mtl.Size.of((max_n + 31) / 32, (a.rows + 7) / 8, 1), mtl.Size.of(256, 1, 1));
+            return;
+        };
         e.setPipeline(k.dsa_scores);
         bind(e, .{ dq, dw, rows_ref, score });
         e.setValue(a, 4);

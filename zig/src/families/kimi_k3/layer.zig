@@ -81,7 +81,13 @@ pub fn kda(x: Ctx, e: *mtl.ComputeEncoder, i: u32, w: *const weights.Kda) void {
     rows(x, e.*, xin, w.b, sc.ref("braw"), H, nh, H, nh);
     rows(x, e.*, xin, w.g, sc.ref("g2"), H, W, H, W);
     const kw = kernels.KdaWeights{ .conv_q = kernels.addr(w.conv_q.ref), .conv_k = kernels.addr(w.conv_k.ref), .conv_v = kernels.addr(w.conv_v.ref), .A_log = kernels.addr(w.A_log.ref), .dt_bias = kernels.addr(w.dt_bias.ref), .o_norm = kernels.addr(w.o_norm.ref) };
-    x.k.kdaRound(e.*, sc.ref("proj"), sc.ref("f"), sc.ref("braw"), sc.ref("g2"), sc.ref("y"), sc.ref("kseg"), sc.nseg, x.st.kdaState(i), kw, .{ .heads = nh, .head0 = kh.lo, .proj_stride = 3 * W, .gate_stride = W, .out_stride = W, .log_rows = x.st.limits.log_rows, .lower_bound = c.lower_bound, .eps = c.eps });
+    const ka = kernels.KdaArgs{ .heads = nh, .head0 = kh.lo, .proj_stride = 3 * W, .gate_stride = W, .out_stride = W, .log_rows = x.st.limits.log_rows, .lower_bound = c.lower_bound, .eps = c.eps };
+    const seg0 = sc.kseg.slice(kernels.KdaSeg, 1)[0];
+    if (sc.nseg == 1 and sc.rows >= 32 and seg0.kept == 0 and (seg0.flags & kernels.seg_commit) != 0) {
+        x.k.kdaRoundFast(e.*, sc.ref("proj"), sc.ref("f"), sc.ref("braw"), sc.ref("g2"), sc.ref("y"), sc.ref("kseg"), sc.ref("qlat"), sc.ref("olat"), sc.rows, x.st.kdaState(i), kw, ka);
+    } else {
+        x.k.kdaRound(e.*, sc.ref("proj"), sc.ref("f"), sc.ref("braw"), sc.ref("g2"), sc.ref("y"), sc.ref("kseg"), sc.nseg, x.st.kdaState(i), kw, ka);
+    }
     rowsAllReduce(x, e, sc.ref("y"), w.o, sc.ref("delta"), W, H, W, H);
 }
 
