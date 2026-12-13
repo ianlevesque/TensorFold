@@ -258,7 +258,11 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .thinking_budget = false,
         .reasoning = true,
         .prompt_cache = rank0 and cache > 0,
-        .warm_turns = rank0 and cache > 0,
+        // Keep exact user/history prompt endpoints resident instead of running a post-reply
+        // background warm pass whose equal-born reply-end snapshot (~8.2 GiB at 250K) would
+        // supersede and evict the user prompt endpoint under budget pressure (causing ends_inside
+        // misses on prompt replays, retries, and shared-prefix queries).
+        .warm_turns = false,
         .plain_only = !o.drafts,
         .policy = if (is_exlr8 and h.dspark != null)
             "Kimi K3.1 Pro EXLR8 v4 + DSA top-2048 MLA + DSpark k=7 on Metal"
@@ -276,7 +280,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     h.warm = .{ .queue = gpu.queue, .scratch = m.last };
     h.host.?.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
     if (rank0 and cache > 0) {
-        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } }, .{ .chunk = 256, .min_prompt = 0, .warm = .waits, .repeat_min = 1 }, cache);
+        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } }, .{ .chunk = 256, .min_prompt = 0, .warm = .off, .repeat_min = 1 }, cache);
         if (o.keep) |n| h.cache.?.most = @intCast(n);
         h.host.?.cache = &h.cache.?;
         h.host.?.info_.prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = Host.snapBytes(h, 1) };
@@ -353,9 +357,9 @@ test "Kimi native capabilities remain limited after the shared lane host constru
     var clock: lanes.fake.FixedClock = .{};
     var core = lanes.Engine.init(a, &config, target.backend(), clock.clock());
     defer core.deinit();
-    var h = nativeHost(a, std.testing.io, &core, .{ .thinking_budget = false, .reasoning = true });
+    var h = nativeHost(a, std.testing.io, &core, .{ .thinking_budget = false, .reasoning = true, .prompt_cache = true, .warm_turns = false });
     const actual = h.engine().info();
-    try std.testing.expect(actual.reasoning);
+    try std.testing.expect(actual.reasoning and actual.prompt_cache and !actual.warm_turns);
     try std.testing.expect(!actual.thinking_budget and !actual.answer_limit and !actual.loop_guard);
     try std.testing.expectEqualStrings(family.config.dsa_config.limit_message, h.words(error.K31ContextLimit));
     try std.testing.expect(std.mem.indexOf(u8, h.words(error.KimiSnapshotCapacity), "configured --context") != null);
